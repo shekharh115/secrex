@@ -2,9 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Internet Permissions (for Online E2EE Relay Mode) -->
+    <!-- Internet & Background Keep-Alive Permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Offline Bluetooth & Wi-Fi Permissions -->
     <uses-permission android:name="android.permission.BLUETOOTH" />
@@ -26,15 +29,23 @@
             android:allowBackup="false"
             android:dataExtractionRules="@xml/data_extraction_rules"
             android:fullBackupContent="@xml/backup_rules"
+            android:icon="@drawable/ic_secrex_icon"
+            android:roundIcon="@drawable/ic_secrex_icon"
             android:label="@string/app_name"
             android:supportsRtl="true"
             android:theme="@style/Theme.SecrexApplication"
             tools:targetApi="31">
 
+        <!-- Pre-downloads Google Code Scanner UI module when available -->
+        <meta-data
+                android:name="com.google.mlkit.vision.DEPENDENCIES"
+                android:value="barcode_ui" />
+
         <activity
                 android:name=".MainActivity"
                 android:exported="true"
                 android:label="@string/app_name"
+                android:launchMode="singleTop"
                 android:theme="@style/Theme.SecrexApplication"
                 android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -42,5 +53,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+                android:name=".SecrexKeepAliveService"
+                android:exported="false"
+                android:foregroundServiceType="remoteMessaging" />
     </application>
 </manifest>

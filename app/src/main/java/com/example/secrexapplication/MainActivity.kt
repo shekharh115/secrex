@@ -7,15 +7,26 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.location.LocationManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Base64
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -26,6 +37,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +68,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -63,6 +76,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -79,6 +93,8 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -86,6 +102,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -95,14 +112,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
@@ -116,13 +138,22 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -136,6 +167,8 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.sqrt
 
 // === STEALTH COLOR PALETTE ===
 private val BgDark = Color(0xFF0A0E14)
@@ -186,6 +219,10 @@ data class ChatMessage(
     val text: String,
     val isMe: Boolean,
     val isSystem: Boolean = false,
+    val expiresAtMillis: Long? = null,
+    val photoBase64: String? = null,
+    val isPhotoCard: Boolean = false,
+    val photoOpened: Boolean = false,
     val timestamp: String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 )
 
@@ -196,7 +233,7 @@ data class PendingAuth(
     val acceptedByMe: Boolean = false
 )
 
-// === ON-DEVICE AES-256-GCM CRYPTO (NEVER SENDS KEYS TO SERVER) ===
+// === ON-DEVICE AES-256-GCM CRYPTO ===
 private object SecrexCrypto {
     private val secureRandom = SecureRandom()
     private const val GCM_IV_LEN = 12
@@ -258,16 +295,31 @@ private object SecrexCrypto {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         return (1..8).map { chars[secureRandom.nextInt(chars.length)] }.joinToString("")
     }
+
+    fun generateQrBitmap(content: String, sizePx: Int = 600): Bitmap? {
+        return try {
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+            val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+            for (x in 0 until sizePx) {
+                for (y in 0 until sizePx) {
+                    bmp.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+                }
+            }
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), SensorEventListener {
 
     private companion object {
-
         const val DEFAULT_RELAY_URL = "https://secrex-relay.onrender.com/"
 
         const val SERVICE_ID = "com.example.secrexapplication"
         const val FRAME_MSG = "MSG"
+        const val FRAME_PHOTO = "PHOTO"
         const val FRAME_TYPE_ON = "TYPE_ON"
         const val FRAME_TYPE_OFF = "TYPE_OFF"
         const val FRAME_NUKE = "NUKE"
@@ -277,14 +329,18 @@ class MainActivity : ComponentActivity() {
         const val FRAME_HELLO = "HELLO"
         const val FRAME_PONG = "PONG"
         const val FRAME_BYE = "BYE"
-        const val MAX_TEXT_BYTES = 30_000
+
+        const val MAX_TEXT_BYTES = 28_000
+        const val MAX_PHOTO_RAW_BYTES = 18_000 // Fits cleanly in both Offline (32KB) and Online (64KB) caps
+        const val MAX_RECONNECT_ATTEMPTS = 5
     }
 
     private val offlineStrategy = Strategy.P2P_STAR
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(45, TimeUnit.SECONDS) // Allows free-tier cold start wakeup
+            .connectTimeout(45, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
             .build()
@@ -301,12 +357,31 @@ class MainActivity : ComponentActivity() {
     private var localTypingSent = false
     private var statusEvent by mutableStateOf<Pair<Long, String>?>(null)
 
+    // Disappearing Message Timer (0 = Off, 10s, 30s, 60s)
+    private val ttlOptions = listOf(0, 10, 30, 60)
+    private var selectedTtlSeconds by mutableIntStateOf(0)
+
+    // Shake-to-Nuke Panic Sensor
+    private var shakeToNukeEnabled by mutableStateOf(true)
+    private var sensorManager: SensorManager? = null
+    private var lastShakeTime = 0L
+    private var shakeCount = 0
+
+    // View-Once Photo Viewer State (RAM-only)
+    private var viewingPhotoMessageId by mutableStateOf<String?>(null)
+    private var viewingPhotoBitmap by mutableStateOf<Bitmap?>(null)
+    private var isCompressingPhoto by mutableStateOf(false)
+
+    // QR Code Preview State
+    private var qrDialogPayload by mutableStateOf<String?>(null)
+
     // === ONLINE E2EE RELAY STATE ===
     private var relayUrlInput by mutableStateOf(DEFAULT_RELAY_URL)
     private var onlineRoomCodeInput by mutableStateOf(SecrexCrypto.randomRoomCode())
     private var onlinePasskeyInput by mutableStateOf(SecrexCrypto.randomPasskey())
     private var isOnlineConnecting by mutableStateOf(false)
     private var isOnlineConnected by mutableStateOf(false)
+    private var isOnlineReconnecting by mutableStateOf(false)
     private var onlineTotalCount by mutableIntStateOf(1)
     private val onlineKnownMembers = mutableStateListOf<String>()
     private var activeOnlineSocket: WebSocket? = null
@@ -314,6 +389,9 @@ class MainActivity : ComponentActivity() {
     private var activeAesKey: SecretKeySpec? = null
     private var activeOnlineRoomCode = ""
     private var activeOnlinePasskey = ""
+    private var activeOnlineWsUrl = ""
+    private var onlineManualLeave = false
+    private var reconnectAttempts = 0
 
     // === OFFLINE NEARBY GROUP STATE ===
     private var offlineRoomNameInput by mutableStateOf("")
@@ -332,6 +410,7 @@ class MainActivity : ComponentActivity() {
     private var isWifiOn by mutableStateOf(true)
     private var isLocationOn by mutableStateOf(true)
 
+    // === ACTIVITY RESULT LAUNCHERS ===
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -341,17 +420,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Keep-alive service still runs cleanly regardless */ }
+
+    private val photoPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            sendViewOncePhotoFromUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Block screenshots, screen recording, and Recent Apps previews
+        // Block screenshots, screen recording, and Recent Apps preview thumbnails
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
 
+        // Block Android Autofill & password-manager scraping across all inputs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         permissionsGranted = hasAllOfflinePermissions()
         refreshRadioStatus()
+
+        // Silently wake up Render free-tier server in the background if pre-configured
+        pingRelayServerInBackground()
 
         setContent {
             MaterialTheme(colorScheme = SecrexColorScheme) {
@@ -364,10 +464,19 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         permissionsGranted = hasAllOfflinePermissions()
         refreshRadioStatus()
+        registerShakeSensor()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager?.unregisterListener(this)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
+        onlineManualLeave = true
+        SecrexKeepAliveService.stop(this)
         teardownOnlineSocket(sendBye = true)
         try {
             Nearby.getConnectionsClient(this).apply {
@@ -378,6 +487,66 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
         }
         wipeAllRamState()
+    }
+
+    // === SHAKE-TO-NUKE ACCELEROMETER LISTENER ===
+    private fun registerShakeSensor() {
+        val manager = sensorManager ?: return
+        manager.unregisterListener(this)
+        if (shakeToNukeEnabled) {
+            manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
+                manager.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+            }
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (!shakeToNukeEnabled || !isInChatRoom || event == null) return
+        val gX = event.values[0] / SensorManager.GRAVITY_EARTH
+        val gY = event.values[1] / SensorManager.GRAVITY_EARTH
+        val gZ = event.values[2] / SensorManager.GRAVITY_EARTH
+        val gForce = sqrt(gX * gX + gY * gY + gZ * gZ)
+
+        if (gForce > 2.75f) {
+            val now = System.currentTimeMillis()
+            if (now - lastShakeTime < 260L) return // Ignore same shake impulse
+            if (now - lastShakeTime > 1000L) {
+                shakeCount = 0
+            }
+            lastShakeTime = now
+            shakeCount++
+            if (shakeCount >= 2) {
+                shakeCount = 0
+                triggerPanicWipeAndExit()
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun triggerPanicWipeAndExit() {
+        try {
+            val frame = "$FRAME_NUKE|$myUsername"
+            if (activeChatMode == TransportMode.ONLINE) {
+                sendOnlineEncryptedFrame(frame)
+            } else {
+                sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+            }
+        } catch (_: Exception) {
+        }
+        onlineManualLeave = true
+        SecrexKeepAliveService.stop(this)
+        teardownOnlineSocket(sendBye = true)
+        try {
+            Nearby.getConnectionsClient(this).apply {
+                stopAdvertising()
+                stopDiscovery()
+                stopAllEndpoints()
+            }
+        } catch (_: Exception) {
+        }
+        wipeAllRamState()
+        finishAndRemoveTask()
     }
 
     // === ROOT UI ===
@@ -418,10 +587,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Offline PIN Approval Dialog
         pendingAuthQueue.firstOrNull()?.let { pending ->
             AuthPinDialog(
                 pending = pending,
                 waitingCount = (pendingAuthQueue.size - 1).coerceAtLeast(0)
+            )
+        }
+
+        // QR Code Invite Dialog
+        qrDialogPayload?.let { payload ->
+            QrInviteDialog(payload = payload, onDismiss = { qrDialogPayload = null })
+        }
+
+        // View-Once Photo Fullscreen Viewer (Shreds bitmap from RAM on dismiss)
+        val photoBmp = viewingPhotoBitmap
+        if (viewingPhotoMessageId != null && photoBmp != null) {
+            ViewOncePhotoViewer(
+                bitmap = photoBmp,
+                onCloseAndShred = { closeAndShredViewingPhoto() }
             )
         }
     }
@@ -499,7 +683,7 @@ class MainActivity : ComponentActivity() {
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Mode Switcher: ONLINE E2EE vs OFFLINE MESH
+            // Mode Switcher
             Surface(
                 color = SurfaceDark,
                 shape = RoundedCornerShape(14.dp),
@@ -533,9 +717,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Shared Stealth Alias Card
+            // Alias + Shake-to-Nuke Card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = SurfaceDark,
@@ -585,10 +769,43 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Shake-to-Nuke Panic Wipe",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Shake twice sharply in chat to wipe RAM & exit",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = shakeToNukeEnabled,
+                            onCheckedChange = { enabled ->
+                                shakeToNukeEnabled = enabled
+                                registerShakeSensor()
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = BgDark,
+                                checkedTrackColor = AccentEmerald
+                            )
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             if (selectedMode == TransportMode.ONLINE) {
                 OnlineLobbySection()
@@ -605,7 +822,6 @@ class MainActivity : ComponentActivity() {
             mutableStateOf(relayUrlInput.contains("YOUR-RELAY-APP"))
         }
 
-        // Room Code + Secret Passkey Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
             color = SurfaceDark,
@@ -643,12 +859,7 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Text(
-                    text = "ROOM CODE (HASHED BEFORE SENDING)",
-                    color = TextSecondary,
-                    fontSize = 10.sp,
-                    letterSpacing = 1.sp
-                )
+                Text("ROOM CODE", color = TextSecondary, fontSize = 10.sp, letterSpacing = 1.sp)
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = onlineRoomCodeInput,
@@ -664,14 +875,9 @@ class MainActivity : ComponentActivity() {
                     colors = stealthFieldColors()
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                Text(
-                    text = "SECRET PASSKEY (NEVER LEAVES YOUR PHONE)",
-                    color = TextSecondary,
-                    fontSize = 10.sp,
-                    letterSpacing = 1.sp
-                )
+                Text("SECRET PASSKEY (NEVER SENT TO SERVER)", color = TextSecondary, fontSize = 10.sp, letterSpacing = 1.sp)
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = onlinePasskeyInput,
@@ -680,19 +886,21 @@ class MainActivity : ComponentActivity() {
                     singleLine = true,
                     enabled = !isOnlineConnecting,
                     placeholder = { Text("Shared secret passphrase", color = TextSecondary) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     shape = RoundedCornerShape(12.dp),
                     colors = stealthFieldColors()
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                // Quick Invite Actions: Show QR / Copy Invite / Server URL
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (showServerConfig) "Hide Relay Server URL" else "Relay Server Settings",
+                        text = if (showServerConfig) "Hide Server URL" else "Server URL",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         modifier = Modifier
@@ -701,17 +909,30 @@ class MainActivity : ComponentActivity() {
                             .padding(vertical = 4.dp)
                     )
 
-                    Text(
-                        text = "Copy Invite",
-                        color = AccentCyan,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(AccentCyan.copy(alpha = 0.14f))
-                            .clickable { copyOnlineInvite(onlineRoomCodeInput, onlinePasskeyInput) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Show QR",
+                            color = AccentEmerald,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AccentEmerald.copy(alpha = 0.14f))
+                                .clickable { openQrInviteFor(onlineRoomCodeInput, onlinePasskeyInput, relayUrlInput) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                        Text(
+                            text = "Copy",
+                            color = AccentCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AccentCyan.copy(alpha = 0.14f))
+                                .clickable { copyOnlineInvite(onlineRoomCodeInput, onlinePasskeyInput) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
                 }
 
                 if (showServerConfig) {
@@ -738,7 +959,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         if (isOnlineConnecting) {
             Surface(
@@ -761,40 +982,55 @@ class MainActivity : ComponentActivity() {
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Free servers can take 20–30 seconds on first wake-up.",
+                        text = "Free servers can take 15–25s if waking from sleep.",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center
                     )
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     TextButton(onClick = { cancelOnlineConnect() }) {
                         Text("Cancel", color = DangerRed)
                     }
                 }
             }
         } else {
-            Button(
-                onClick = { connectOnlineRoom() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AccentCyan,
-                    contentColor = Color(0xFF061B26)
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Lock,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Enter Encrypted Room", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Button(
+                    onClick = { connectOnlineRoom(isReconnect = false) },
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .height(54.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AccentCyan,
+                        contentColor = Color(0xFF061B26)
+                    )
+                ) {
+                    Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Enter Room", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+
+                OutlinedButton(
+                    onClick = { launchQrScanner() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(54.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.5.dp, AccentEmerald),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentEmerald)
+                ) {
+                    Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Scan QR", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Surface(
             color = SurfaceDark,
@@ -803,17 +1039,12 @@ class MainActivity : ComponentActivity() {
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Online Zero-Trace Guarantee",
-                    color = TextPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
+                Text("Zero-Trace Protection Active", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Spacer(modifier = Modifier.height(8.dp))
-                PrivacyFeatureRow("AES-256-GCM encrypted before leaving your phone")
-                PrivacyFeatureRow("Server sees only hashed room IDs & unreadable gibberish")
-                PrivacyFeatureRow("Works for 1-to-1 & Groups on Jio/Airtel 4G/5G/Wi-Fi")
-                PrivacyFeatureRow("Zero accounts, zero DB, peers never see your IP")
+                PrivacyFeatureRow("AES-256-GCM encryption + zero server storage")
+                PrivacyFeatureRow("View-once encrypted photos (never saved to gallery)")
+                PrivacyFeatureRow("Disappearing messages + Shake-to-Nuke panic wipe")
+                PrivacyFeatureRow("Background stay-alive + auto-reconnect on 4G/5G")
             }
         }
     }
@@ -867,7 +1098,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         if (!isBusy) {
             Row(
@@ -885,11 +1116,7 @@ class MainActivity : ComponentActivity() {
                         contentColor = Color(0xFF041C0F)
                     )
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Host Local", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
@@ -903,11 +1130,7 @@ class MainActivity : ComponentActivity() {
                     border = BorderStroke(1.5.dp, AccentCyan),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentCyan)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Join Local", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
@@ -919,17 +1142,10 @@ class MainActivity : ComponentActivity() {
                     .fillMaxWidth()
                     .height(50.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = DangerRedBg,
-                    contentColor = DangerRed
-                ),
+                colors = ButtonDefaults.buttonColors(containerColor = DangerRedBg, contentColor = DangerRed),
                 border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.5f))
             ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Default.Close, null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Cancel Scan", fontWeight = FontWeight.SemiBold)
             }
@@ -940,9 +1156,7 @@ class MainActivity : ComponentActivity() {
         when {
             offlineConnectingToName != null -> {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 28.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     CircularProgressIndicator(color = WarnAmber, strokeWidth = 3.dp)
@@ -962,9 +1176,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(modifier = Modifier.height(10.dp))
                 if (offlineDiscoveredRooms.isEmpty()) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         RadarPulse(color = AccentCyan)
@@ -986,12 +1198,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // === UNIFIED CHAT SCREEN (ONLINE E2EE + OFFLINE GROUP) ===
+    // === UNIFIED CHAT SCREEN ===
     @Composable
     private fun ChatScreen() {
         var inputText by remember { mutableStateOf("") }
         var showNukeConfirm by remember { mutableStateOf(false) }
         var showMembersDialog by remember { mutableStateOf(false) }
+        var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
         val listState = rememberLazyListState()
 
         val isOnline = activeChatMode == TransportMode.ONLINE
@@ -1003,13 +1216,24 @@ class MainActivity : ComponentActivity() {
         }
         val canSendNow = if (isOnline) isOnlineConnected else offlineConnectedPeers.isNotEmpty()
 
+        // 1-second self-destruct ticker that purges expired messages from RAM
+        LaunchedEffect(isInChatRoom) {
+            while (isInChatRoom) {
+                val now = System.currentTimeMillis()
+                nowMillis = now
+                messages.removeAll { msg ->
+                    msg.expiresAtMillis != null && msg.expiresAtMillis <= now
+                }
+                delay(1000)
+            }
+        }
+
         LaunchedEffect(messages.size) {
             if (messages.isNotEmpty()) {
                 listState.animateScrollToItem(messages.size - 1)
             }
         }
 
-        // Live typing indicator debounce
         LaunchedEffect(inputText) {
             if (!canSendNow) return@LaunchedEffect
             if (inputText.isNotEmpty()) {
@@ -1037,15 +1261,11 @@ class MainActivity : ComponentActivity() {
                 .imePadding()
         ) {
             // Top Bar
-            Surface(
-                color = SurfaceDark,
-                tonalElevation = 4.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Surface(color = SurfaceDark, tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val accent = if (isOnline) AccentCyan else AccentEmerald
@@ -1059,7 +1279,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(38.dp)
                                 .clip(CircleShape)
                                 .background(if (isOnline) AccentCyanDark else AccentEmeraldDark)
                                 .border(1.5.dp, accent, CircleShape),
@@ -1069,11 +1289,11 @@ class MainActivity : ComponentActivity() {
                                 text = activeRoomName.take(1).uppercase(),
                                 color = accent,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 17.sp
+                                fontSize = 16.sp
                             )
                         }
 
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(9.dp))
 
                         Column {
                             Text(
@@ -1085,14 +1305,16 @@ class MainActivity : ComponentActivity() {
                                 overflow = TextOverflow.Ellipsis
                             )
                             val subtitleText = when {
+                                isOnline && isOnlineReconnecting -> "Reconnecting..."
                                 activeTypers.size == 1 -> "${activeTypers.first()} is typing..."
-                                activeTypers.size > 1 -> "${activeTypers.take(2).joinToString(", ")} are typing..."
-                                isOnline && totalOnline <= 1 -> "Online E2EE • Waiting for peer (Tap for invite)"
+                                activeTypers.size > 1 -> "${activeTypers.take(2).joinToString(", ")} typing..."
+                                isOnline && totalOnline <= 1 -> "Online • Tap for QR / Invite"
                                 isOnline -> "Online E2EE • $totalOnline in room"
-                                isOfflineHost && offlineConnectedPeers.isEmpty() -> "Local Host • Waiting for members..."
+                                isOfflineHost && offlineConnectedPeers.isEmpty() -> "Local Host • Waiting..."
                                 else -> "Offline • $totalOnline online"
                             }
                             val subtitleColor = when {
+                                isOnlineReconnecting -> WarnAmber
                                 activeTypers.isNotEmpty() -> AccentCyan
                                 (isOnline && totalOnline <= 1) || (!isOnline && isOfflineHost && offlineConnectedPeers.isEmpty()) -> WarnAmber
                                 else -> accent
@@ -1100,54 +1322,53 @@ class MainActivity : ComponentActivity() {
                             Text(
                                 text = subtitleText,
                                 color = subtitleColor,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
 
+                    // Disappearing Message Timer Toggle Pill
+                    val ttlLabel = if (selectedTtlSeconds == 0) "TTL" else "${selectedTtlSeconds}s"
+                    StatusPill(
+                        text = ttlLabel,
+                        color = if (selectedTtlSeconds == 0) TextSecondary else WarnAmber,
+                        onClick = { cycleDisappearingTimer() }
+                    )
+
                     if (!isOnline && isOfflineHost) {
                         Spacer(modifier = Modifier.width(4.dp))
                         StatusPill(
-                            text = if (isOfflineRoomOpen) "OPEN" else "LOCKED",
+                            text = if (isOfflineRoomOpen) "OPEN" else "LOCK",
                             color = if (isOfflineRoomOpen) AccentEmerald else WarnAmber,
                             onClick = { toggleOfflineRoomOpenState() }
                         )
+                    } else if (isOnline) {
+                        IconButton(
+                            onClick = { openQrInviteFor(activeOnlineRoomCode, activeOnlinePasskey, activeOnlineWsUrl) },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(Icons.Default.Share, "Show QR", tint = AccentCyan, modifier = Modifier.size(19.dp))
+                        }
                     }
 
-                    IconButton(onClick = { showNukeConfirm = true }) {
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "Wipe Chat",
-                            tint = WarnAmber
-                        )
+                    IconButton(onClick = { showNukeConfirm = true }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Delete, "Wipe Chat", tint = WarnAmber, modifier = Modifier.size(20.dp))
                     }
 
-                    IconButton(onClick = { leaveActiveChat() }) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Leave",
-                            tint = DangerRed
-                        )
+                    IconButton(onClick = { leaveActiveChat() }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Close, "Leave", tint = DangerRed, modifier = Modifier.size(20.dp))
                     }
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(BorderSubtle)
-            )
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(BorderSubtle))
 
-            // Waiting state for Offline Host before first member joins
+            // Offline Host Waiting Overlay
             if (!isOnline && isOfflineHost && offlineConnectedPeers.isEmpty() && messages.size <= 1) {
                 Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(24.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
@@ -1161,7 +1382,7 @@ class MainActivity : ComponentActivity() {
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Ask nearby phones to switch to Offline Local → Join Local.",
+                        text = "Ask nearby phones to tap Offline Local → Join Local.",
                         color = TextSecondary,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
@@ -1170,9 +1391,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -1180,23 +1399,52 @@ class MainActivity : ComponentActivity() {
                         if (msg.isSystem) {
                             SystemBanner(msg.text)
                         } else {
-                            ChatBubble(msg)
+                            ChatBubble(
+                                msg = msg,
+                                nowMillis = nowMillis,
+                                onOpenPhoto = { openViewOncePhoto(msg) }
+                            )
                         }
                     }
                 }
             }
 
-            // Message Input Bar
-            Surface(
-                color = SurfaceDark,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            // Message + View-Once Photo Input Bar
+            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // View-Once Photo Picker Button
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(SurfaceElevated)
+                            .border(1.dp, BorderSubtle, CircleShape)
+                            .clickable(enabled = canSendNow && !isCompressingPhoto) {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isCompressingPhoto) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AccentCyan, strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Send View-Once Photo",
+                                tint = if (canSendNow) AccentCyan else TextSecondary.copy(alpha = 0.4f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
@@ -1205,12 +1453,20 @@ class MainActivity : ComponentActivity() {
                         enabled = canSendNow,
                         placeholder = {
                             Text(
-                                text = if (canSendNow) "Encrypted message..." else "Waiting for connection...",
-                                color = TextSecondary
+                                text = when {
+                                    !canSendNow -> "Waiting for connection..."
+                                    selectedTtlSeconds > 0 -> "Self-destructs in ${selectedTtlSeconds}s..."
+                                    else -> "Encrypted message..."
+                                },
+                                color = TextSecondary,
+                                fontSize = 14.sp
                             )
                         },
                         shape = RoundedCornerShape(24.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Text,
+                            imeAction = ImeAction.Send
+                        ),
                         keyboardActions = KeyboardActions(
                             onSend = {
                                 if (canSendNow && inputText.isNotBlank()) {
@@ -1228,7 +1484,7 @@ class MainActivity : ComponentActivity() {
                     val btnColor = if (isOnline) AccentCyan else AccentEmerald
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(46.dp)
                             .clip(CircleShape)
                             .background(if (sendEnabled) btnColor else SurfaceElevated)
                             .clickable(enabled = sendEnabled) {
@@ -1259,7 +1515,7 @@ class MainActivity : ComponentActivity() {
                 titleContentColor = TextPrimary,
                 textContentColor = TextSecondary,
                 title = { Text("Wipe Chat History?", fontWeight = FontWeight.Bold) },
-                text = { Text("Immediately erases all messages from RAM on every phone in this room.") },
+                text = { Text("Immediately erases all messages & photos from RAM on every phone in this room.") },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -1267,20 +1523,98 @@ class MainActivity : ComponentActivity() {
                             nukeRoomChat()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.White)
-                    ) {
-                        Text("Wipe Everyone")
-                    }
+                    ) { Text("Wipe Everyone") }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showNukeConfirm = false }) {
-                        Text("Cancel", color = TextSecondary)
-                    }
+                    TextButton(onClick = { showNukeConfirm = false }) { Text("Cancel", color = TextSecondary) }
                 }
             )
         }
     }
 
-    // === SHARED DIALOGS & REUSABLE COMPONENTS ===
+    // === DIALOGS & REUSABLE UI ===
+
+    @Composable
+    private fun QrInviteDialog(payload: String, onDismiss: () -> Unit) {
+        val qrBitmap = remember(payload) { SecrexCrypto.generateQrBitmap(payload, 620) }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = SurfaceDark,
+            titleContentColor = TextPrimary,
+            title = { Text("Scan to Join Instantly", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (qrBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(14.dp)
+                        ) {
+                            Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = "Secrex Room QR",
+                                modifier = Modifier.size(220.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "On the other phone, tap 'Scan QR' in Online E2EE mode.\nIncludes Room Code, Passkey & Server URL.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onDismiss) { Text("Done", color = AccentCyan) }
+            }
+        )
+    }
+
+    @Composable
+    private fun ViewOncePhotoViewer(bitmap: Bitmap, onCloseAndShred: () -> Unit) {
+        Dialog(
+            onDismissRequest = onCloseAndShred,
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.96f))
+                    .clickable { onCloseAndShred() }
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "View-Once Photo",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp)
+                )
+
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPill(text = "VIEW ONCE • TAP TO SHRED", color = WarnAmber)
+                    IconButton(onClick = onCloseAndShred) {
+                        Icon(Icons.Default.Close, "Close & Shred", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
 
     @Composable
     private fun RoomInfoAndMembersDialog(isOnline: Boolean, onDismiss: () -> Unit) {
@@ -1290,10 +1624,7 @@ class MainActivity : ComponentActivity() {
             titleContentColor = TextPrimary,
             textContentColor = TextSecondary,
             title = {
-                Text(
-                    text = if (isOnline) "Online E2EE Room" else "Local Room Members",
-                    fontWeight = FontWeight.Bold
-                )
+                Text(if (isOnline) "Online E2EE Room" else "Local Room Members", fontWeight = FontWeight.Bold)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1312,12 +1643,20 @@ class MainActivity : ComponentActivity() {
                                 Text("PASSKEY: $activeOnlinePasskey", color = AccentEmerald, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                             }
                         }
-                        Button(
-                            onClick = { copyOnlineInvite(activeOnlineRoomCode, activeOnlinePasskey) },
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark)
-                        ) {
-                            Text("Copy Invite Details", fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    openQrInviteFor(activeOnlineRoomCode, activeOnlinePasskey, activeOnlineWsUrl)
+                                },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = BgDark)
+                            ) { Text("Show QR", fontWeight = FontWeight.Bold) }
+                            Button(
+                                onClick = { copyOnlineInvite(activeOnlineRoomCode, activeOnlinePasskey) },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark)
+                            ) { Text("Copy", fontWeight = FontWeight.Bold) }
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text("Devices in room: $onlineTotalCount", color = TextSecondary, fontSize = 12.sp)
@@ -1346,11 +1685,90 @@ class MainActivity : ComponentActivity() {
                 }
             },
             confirmButton = {
-                TextButton(onClick = onDismiss) {
-                    Text("Close", color = AccentCyan)
-                }
+                TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) }
             }
         )
+    }
+
+    @Composable
+    private fun ChatBubble(msg: ChatMessage, nowMillis: Long, onOpenPhoto: () -> Unit) {
+        val alignment = if (msg.isMe) Alignment.End else Alignment.Start
+        val bubbleColor = if (msg.isMe) BubbleMine else BubblePeer
+        val bubbleShape = if (msg.isMe) {
+            RoundedCornerShape(topStart = 16.dp, topEnd = 4.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
+        } else {
+            RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
+        }
+        val remainingSec = msg.expiresAtMillis?.let { max(0L, (it - nowMillis + 999L) / 1000L) }
+
+        Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = alignment) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 290.dp)
+                    .clip(bubbleShape)
+                    .background(bubbleColor)
+                    .border(
+                        1.dp,
+                        if (msg.isMe) AccentEmerald.copy(alpha = 0.25f) else BorderSubtle,
+                        bubbleShape
+                    )
+                    .let {
+                        if (msg.isPhotoCard && !msg.photoOpened && msg.photoBase64 != null) {
+                            it.clickable(onClick = onOpenPhoto)
+                        } else it
+                    }
+                    .padding(horizontal = 14.dp, vertical = 9.dp)
+            ) {
+                Column {
+                    if (!msg.isMe) {
+                        Text(msg.sender, color = senderColorFor(msg.sender), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(2.dp))
+                    }
+
+                    if (msg.isPhotoCard) {
+                        val isUnopened = !msg.photoOpened && msg.photoBase64 != null
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = if (isUnopened) WarnAmber else TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = msg.text,
+                                color = if (isUnopened) WarnAmber else TextSecondary,
+                                fontSize = 14.sp,
+                                fontWeight = if (isUnopened) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    } else {
+                        Text(msg.text, color = TextPrimary, fontSize = 15.sp, lineHeight = 20.sp)
+                    }
+
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Row(
+                        modifier = Modifier.align(Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (remainingSec != null) {
+                            Text(
+                                text = "${remainingSec}s",
+                                color = WarnAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = msg.timestamp,
+                            color = TextSecondary.copy(alpha = 0.8f),
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+            }
+        }
     }
 
     @Composable
@@ -1395,31 +1813,16 @@ class MainActivity : ComponentActivity() {
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(accent)
-            )
+            Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(accent))
             Spacer(modifier = Modifier.width(10.dp))
-            Text(
-                text = name,
-                color = TextPrimary,
-                fontSize = 14.sp,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(name, color = TextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (onKick != null) {
                 Text(
                     text = "Remove",
                     color = DangerRed,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onKick)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onKick).padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
         }
@@ -1463,13 +1866,7 @@ class MainActivity : ComponentActivity() {
                             .padding(vertical = 14.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = spacedPin,
-                            color = AccentEmerald,
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
+                        Text(spacedPin, color = AccentEmerald, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                     }
                     if (pending.acceptedByMe) {
                         Spacer(modifier = Modifier.height(14.dp))
@@ -1486,14 +1883,10 @@ class MainActivity : ComponentActivity() {
                     onClick = { acceptOfflineConnection(pending) },
                     enabled = !pending.acceptedByMe,
                     colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color(0xFF041C0F))
-                ) {
-                    Text(if (pending.acceptedByMe) "Accepted" else "Accept")
-                }
+                ) { Text(if (pending.acceptedByMe) "Accepted" else "Accept") }
             },
             dismissButton = {
-                TextButton(onClick = { rejectOfflineConnection(pending) }) {
-                    Text("Reject", color = DangerRed)
-                }
+                TextButton(onClick = { rejectOfflineConnection(pending) }) { Text("Reject", color = DangerRed) }
             }
         )
     }
@@ -1501,26 +1894,14 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun DiscoveredRoomCard(endpointId: String, roomLabel: String, onClick: () -> Unit) {
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .clickable(onClick = onClick),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick),
             color = SurfaceDark,
             shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, BorderSubtle)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(CircleShape)
-                        .background(SurfaceElevated)
-                        .border(1.dp, AccentCyan.copy(alpha = 0.5f), CircleShape),
+                    modifier = Modifier.size(42.dp).clip(CircleShape).background(SurfaceElevated).border(1.dp, AccentCyan.copy(alpha = 0.5f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(roomLabel.take(1).uppercase(), color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -1531,53 +1912,9 @@ class MainActivity : ComponentActivity() {
                     Text("Room ID: $endpointId", color = TextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 }
                 Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AccentCyan.copy(alpha = 0.15f))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(AccentCyan.copy(alpha = 0.15f)).padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Text("Join", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun ChatBubble(msg: ChatMessage) {
-        val alignment = if (msg.isMe) Alignment.End else Alignment.Start
-        val bubbleColor = if (msg.isMe) BubbleMine else BubblePeer
-        val bubbleShape = if (msg.isMe) {
-            RoundedCornerShape(topStart = 16.dp, topEnd = 4.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
-        } else {
-            RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
-        }
-
-        Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = alignment) {
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 290.dp)
-                    .clip(bubbleShape)
-                    .background(bubbleColor)
-                    .border(
-                        1.dp,
-                        if (msg.isMe) AccentEmerald.copy(alpha = 0.25f) else BorderSubtle,
-                        bubbleShape
-                    )
-                    .padding(horizontal = 14.dp, vertical = 9.dp)
-            ) {
-                Column {
-                    if (!msg.isMe) {
-                        Text(msg.sender, color = senderColorFor(msg.sender), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Spacer(modifier = Modifier.height(2.dp))
-                    }
-                    Text(msg.text, color = TextPrimary, fontSize = 15.sp, lineHeight = 20.sp)
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = msg.timestamp,
-                        color = TextSecondary.copy(alpha = 0.8f),
-                        fontSize = 10.sp,
-                        modifier = Modifier.align(Alignment.End)
-                    )
                 }
             }
         }
@@ -1605,12 +1942,12 @@ class MainActivity : ComponentActivity() {
             .background(color.copy(alpha = 0.14f))
             .border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
             .let { if (onClick != null) it.clickable(onClick = onClick) else it }
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 9.dp, vertical = 5.dp)
 
         Row(modifier = mod, verticalAlignment = Alignment.CenterVertically) {
-            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(color))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(text, color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(color))
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(text, color = color, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
         }
     }
 
@@ -1636,9 +1973,7 @@ class MainActivity : ComponentActivity() {
                     colors = ButtonDefaults.buttonColors(containerColor = WarnAmber, contentColor = BgDark),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    Text(actionLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
+                ) { Text(actionLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
             }
         }
     }
@@ -1672,11 +2007,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun RadioFixChip(label: String, onClick: () -> Unit) {
         Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .background(WarnAmber)
-                .clickable(onClick = onClick)
-                .padding(horizontal = 12.dp, vertical = 7.dp)
+            modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(WarnAmber).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp)
         ) {
             Text("Enable $label", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
         }
@@ -1732,7 +2063,151 @@ class MainActivity : ComponentActivity() {
     )
 
     // =========================================================================
-    // ONLINE E2EE RELAY ENGINE
+    // QR CODE GENERATE & SCAN
+    // =========================================================================
+
+    private fun openQrInviteFor(roomCode: String, passkey: String, serverUrl: String) {
+        val normalized = normalizeWsUrl(serverUrl)
+        if (normalized == null) {
+            showStatus("Enter your Relay Server URL first before generating a QR code.")
+            return
+        }
+        val code = roomCode.trim().uppercase(Locale.US)
+        val key = passkey.trim()
+        if (code.length < 4 || key.length < 4) {
+            showStatus("Room Code & Passkey must be at least 4 characters.")
+            return
+        }
+        qrDialogPayload = "SECREX|$code|$key|$normalized"
+    }
+
+    private fun launchQrScanner() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+        GmsBarcodeScanning.getClient(this, options)
+            .startScan()
+            .addOnSuccessListener { barcode ->
+                val raw = barcode.rawValue ?: return@addOnSuccessListener
+                val parts = raw.split("|", limit = 4)
+                if (parts.size == 4 && parts[0] == "SECREX") {
+                    onlineRoomCodeInput = parts[1].uppercase(Locale.US)
+                    onlinePasskeyInput = parts[2]
+                    relayUrlInput = parts[3]
+                    showStatus("QR scanned! Entering encrypted room...")
+                    connectOnlineRoom(isReconnect = false)
+                } else {
+                    showStatus("Not a valid Secrex Room QR code.")
+                }
+            }
+            .addOnFailureListener { err ->
+                showStatus("QR scanner unavailable: ${err.localizedMessage ?: "Enter details manually"}")
+            }
+    }
+
+    // =========================================================================
+    // VIEW-ONCE ENCRYPTED PHOTOS (100% RAM-ONLY)
+    // =========================================================================
+
+    private fun sendViewOncePhotoFromUri(uri: Uri) {
+        isCompressingPhoto = true
+        val ttl = selectedTtlSeconds
+        Thread {
+            val encoded = compressImageUriToRamBase64(uri)
+            runOnUiThread {
+                isCompressingPhoto = false
+                if (encoded == null) {
+                    showStatus("Could not process photo.")
+                    return@runOnUiThread
+                }
+                val frame = "$FRAME_PHOTO|$myUsername|$ttl|$encoded"
+                if (activeChatMode == TransportMode.ONLINE) {
+                    sendOnlineEncryptedFrame(frame)
+                } else {
+                    sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+                }
+                val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+                messages.add(
+                    ChatMessage(
+                        sender = myUsername,
+                        text = "View-once photo sent",
+                        isMe = true,
+                        expiresAtMillis = expiresAt,
+                        isPhotoCard = true,
+                        photoOpened = true // Sender doesn't retain image bytes in RAM
+                    )
+                )
+            }
+        }.start()
+    }
+
+    private fun compressImageUriToRamBase64(uri: Uri): String? {
+        return try {
+            val original = contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            } ?: return null
+
+            val maxDim = 480
+            val ratio = minOf(maxDim.toFloat() / original.width, maxDim.toFloat() / original.height, 1f)
+            val targetW = max(1, (original.width * ratio).toInt())
+            val targetH = max(1, (original.height * ratio).toInt())
+            val scaled = if (ratio < 1f) Bitmap.createScaledBitmap(original, targetW, targetH, true) else original
+            if (scaled != original) original.recycle()
+
+            val out = ByteArrayOutputStream()
+            var quality = 68
+            var bytes: ByteArray
+            do {
+                out.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                bytes = out.toByteArray()
+                quality -= 12
+            } while (bytes.size > MAX_PHOTO_RAW_BYTES && quality >= 20)
+            scaled.recycle()
+
+            if (bytes.size > MAX_PHOTO_RAW_BYTES) return null
+            Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun openViewOncePhoto(msg: ChatMessage) {
+        val b64 = msg.photoBase64 ?: return
+        val bmp = try {
+            val bytes = Base64.decode(b64, Base64.NO_WRAP)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Exception) {
+            null
+        }
+        if (bmp == null) {
+            showStatus("Unable to open encrypted photo.")
+            return
+        }
+        viewingPhotoMessageId = msg.id
+        viewingPhotoBitmap = bmp
+    }
+
+    private fun closeAndShredViewingPhoto() {
+        val targetId = viewingPhotoMessageId
+        viewingPhotoMessageId = null
+        viewingPhotoBitmap = null
+
+        if (targetId != null) {
+            val idx = messages.indexOfFirst { it.id == targetId }
+            if (idx >= 0) {
+                messages[idx] = messages[idx].copy(
+                    photoBase64 = null,
+                    photoOpened = true,
+                    text = "Photo viewed & shredded"
+                )
+            }
+        }
+    }
+
+    // =========================================================================
+    // ONLINE E2EE RELAY ENGINE + AUTO-RECONNECT + SILENT WAKE-UP
     // =========================================================================
 
     private fun normalizeWsUrl(raw: String): String? {
@@ -1747,27 +2222,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun connectOnlineRoom() {
-        val wsUrl = normalizeWsUrl(relayUrlInput)
-        if (wsUrl == null) {
+    private fun pingRelayServerInBackground() {
+        val wsUrl = normalizeWsUrl(relayUrlInput) ?: return
+        val httpUrl = when {
+            wsUrl.startsWith("wss://", ignoreCase = true) -> "https://" + wsUrl.substring(6)
+            wsUrl.startsWith("ws://", ignoreCase = true) -> "http://" + wsUrl.substring(5)
+            else -> return
+        }
+        try {
+            val req = Request.Builder().url(httpUrl).build()
+            httpClient.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) {
+                    response.close()
+                }
+            })
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun connectOnlineRoom(isReconnect: Boolean) {
+        val wsUrl = if (isReconnect) activeOnlineWsUrl else normalizeWsUrl(relayUrlInput)
+        if (wsUrl.isNullOrBlank()) {
             showStatus("Paste your deployed Relay Server URL first.")
             return
         }
-        val roomCode = onlineRoomCodeInput.trim().uppercase(Locale.US)
-        val passkey = onlinePasskeyInput.trim()
+        val roomCode = if (isReconnect) activeOnlineRoomCode else onlineRoomCodeInput.trim().uppercase(Locale.US)
+        val passkey = if (isReconnect) activeOnlinePasskey else onlinePasskeyInput.trim()
         if (roomCode.length < 4 || passkey.length < 4) {
             showStatus("Room Code and Passkey must be at least 4 characters.")
             return
         }
 
         val alias = cleanAlias()
-        isOnlineConnecting = true
-        activeOnlineRoomCode = roomCode
-        activeOnlinePasskey = passkey
+        onlineManualLeave = false
+        if (!isReconnect) {
+            isOnlineConnecting = true
+            reconnectAttempts = 0
+            activeOnlineRoomCode = roomCode
+            activeOnlinePasskey = passkey
+            activeOnlineWsUrl = wsUrl
+            requestNotificationPermissionIfNeeded()
+        } else {
+            isOnlineReconnecting = true
+        }
 
-        // Derive AES-256 key on a background thread so UI stays silky smooth
         Thread {
-            val aesKey = SecrexCrypto.deriveRoomKey(roomCode, passkey)
+            val aesKey = activeAesKey ?: SecrexCrypto.deriveRoomKey(roomCode, passkey)
             val roomHash = SecrexCrypto.sha256Hex("secrex-room:$roomCode")
             activeAesKey = aesKey
 
@@ -1776,6 +2277,7 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
                 runOnUiThread {
                     isOnlineConnecting = false
+                    isOnlineReconnecting = false
                     showStatus("Invalid Relay Server URL format.")
                 }
                 return@Thread
@@ -1783,39 +2285,39 @@ class MainActivity : ComponentActivity() {
 
             activeOnlineSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    // Send ONLY the SHA-256 hash of the room code to the relay
-                    val joinJson = JSONObject()
-                        .put("t", "JOIN")
-                        .put("r", roomHash)
-                        .toString()
-                    webSocket.send(joinJson)
+                    webSocket.send(JSONObject().put("t", "JOIN").put("r", roomHash).toString())
 
-                    // Announce encrypted presence to peers holding the matching passkey
                     val helloEncrypted = SecrexCrypto.encrypt("$FRAME_HELLO|$alias", aesKey)
-                    val helloJson = JSONObject()
-                        .put("t", "RELAY")
-                        .put("d", helloEncrypted)
-                        .toString()
-                    webSocket.send(helloJson)
+                    webSocket.send(JSONObject().put("t", "RELAY").put("d", helloEncrypted).toString())
 
                     runOnUiThread {
                         isOnlineConnecting = false
+                        isOnlineReconnecting = false
                         isOnlineConnected = true
+                        reconnectAttempts = 0
                         activeChatMode = TransportMode.ONLINE
                         activeRoomName = "Room $roomCode"
-                        onlineTotalCount = 1
-                        onlineKnownMembers.clear()
-                        typingPeers.clear()
-                        messages.clear()
-                        messages.add(
-                            ChatMessage(
-                                sender = "",
-                                text = "AES-256-GCM tunnel active • Share Room $roomCode + Passkey",
-                                isMe = false,
-                                isSystem = true
+                        SecrexKeepAliveService.start(this@MainActivity)
+
+                        if (!isReconnect) {
+                            onlineTotalCount = 1
+                            onlineKnownMembers.clear()
+                            typingPeers.clear()
+                            messages.clear()
+                            messages.add(
+                                ChatMessage(
+                                    sender = "",
+                                    text = "AES-256-GCM active • Tap Share icon for QR invite",
+                                    isMe = false,
+                                    isSystem = true
+                                )
                             )
-                        )
-                        isInChatRoom = true
+                            isInChatRoom = true
+                        } else {
+                            messages.add(
+                                ChatMessage(sender = "", text = "Reconnected to encrypted room", isMe = false, isSystem = true)
+                            )
+                        }
                     }
                 }
 
@@ -1846,7 +2348,7 @@ class MainActivity : ComponentActivity() {
                                     messages.add(
                                         ChatMessage(
                                             sender = "",
-                                            text = "Blocked unreadable packet (a peer used a different passkey)",
+                                            text = "Blocked unreadable packet (wrong passkey)",
                                             isMe = false,
                                             isSystem = true
                                         )
@@ -1862,15 +2364,15 @@ class MainActivity : ComponentActivity() {
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     runOnUiThread {
                         if (activeOnlineSocket == webSocket) {
-                            handleOnlineDisconnect("Disconnected from relay. Chat wiped from RAM.")
+                            handleUnexpectedOnlineDrop("Relay closed connection.")
                         }
                     }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     runOnUiThread {
-                        if (activeOnlineSocket == webSocket || isOnlineConnecting) {
-                            handleOnlineDisconnect("Connection failed: ${t.localizedMessage ?: "Check server URL & internet"}")
+                        if (activeOnlineSocket == webSocket || isOnlineConnecting || isOnlineReconnecting) {
+                            handleUnexpectedOnlineDrop(t.localizedMessage ?: "Network interrupted")
                         }
                     }
                 }
@@ -1878,7 +2380,32 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
+    private fun handleUnexpectedOnlineDrop(reason: String) {
+        if (onlineManualLeave) return
+        activeOnlineSocket = null
+        isOnlineConnected = false
+
+        // If already in chat, attempt silent auto-reconnect before wiping
+        if (isInChatRoom && activeChatMode == TransportMode.ONLINE && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+            reconnectAttempts++
+            isOnlineReconnecting = true
+            mainHandler.postDelayed({
+                if (!onlineManualLeave && isInChatRoom && activeChatMode == TransportMode.ONLINE) {
+                    connectOnlineRoom(isReconnect = true)
+                }
+            }, 2500L)
+        } else {
+            SecrexKeepAliveService.stop(this)
+            teardownOnlineSocket(sendBye = false)
+            if (isInChatRoom && activeChatMode == TransportMode.ONLINE) {
+                wipeAllRamState()
+            }
+            showStatus("Connection lost: $reason")
+        }
+    }
+
     private fun cancelOnlineConnect() {
+        onlineManualLeave = true
         teardownOnlineSocket(sendBye = false)
         isOnlineConnecting = false
         showStatus("Connection cancelled.")
@@ -1888,24 +2415,42 @@ class MainActivity : ComponentActivity() {
         val socket = activeOnlineSocket ?: return
         val key = activeAesKey ?: return
         val encrypted = SecrexCrypto.encrypt(plaintextFrame, key)
-        val envelope = JSONObject()
-            .put("t", "RELAY")
-            .put("d", encrypted)
-            .toString()
+        val envelope = JSONObject().put("t", "RELAY").put("d", encrypted).toString()
         socket.send(envelope)
     }
 
     private fun handleIncomingOnlinePlaintext(plain: String) {
-        val parts = plain.split("|", limit = 3)
+        val parts = plain.split("|", limit = 4)
         val type = parts.firstOrNull() ?: return
 
         when (type) {
             FRAME_MSG -> {
                 val sender = parts.getOrElse(1) { "Peer" }
-                val body = parts.getOrElse(2) { "" }
+                val ttl = if (parts.size >= 4) parts[2].toIntOrNull() ?: 0 else 0
+                val body = if (parts.size >= 4) parts[3] else parts.getOrElse(2) { "" }
                 if (!onlineKnownMembers.contains(sender)) onlineKnownMembers.add(sender)
                 typingPeers.remove(sender)
-                messages.add(ChatMessage(sender = sender, text = body, isMe = false))
+                val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+                messages.add(ChatMessage(sender = sender, text = body, isMe = false, expiresAtMillis = expiresAt))
+            }
+
+            FRAME_PHOTO -> {
+                val sender = parts.getOrElse(1) { "Peer" }
+                val ttl = parts.getOrElse(2) { "0" }.toIntOrNull() ?: 0
+                val b64 = parts.getOrElse(3) { return }
+                if (!onlineKnownMembers.contains(sender)) onlineKnownMembers.add(sender)
+                typingPeers.remove(sender)
+                val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+                messages.add(
+                    ChatMessage(
+                        sender = sender,
+                        text = "View-Once Photo • Tap to reveal",
+                        isMe = false,
+                        expiresAtMillis = expiresAt,
+                        photoBase64 = b64,
+                        isPhotoCard = true
+                    )
+                )
             }
 
             FRAME_TYPE_ON -> {
@@ -1920,44 +2465,29 @@ class MainActivity : ComponentActivity() {
 
             FRAME_NUKE -> {
                 val initiator = parts.getOrElse(1) { "Peer" }
+                closeAndShredViewingPhoto()
                 typingPeers.clear()
                 messages.clear()
-                messages.add(
-                    ChatMessage(
-                        sender = "",
-                        text = "$initiator wiped room chat from RAM",
-                        isMe = false,
-                        isSystem = true
-                    )
-                )
+                messages.add(ChatMessage(sender = "", text = "$initiator wiped room chat from RAM", isMe = false, isSystem = true))
             }
 
             FRAME_HELLO -> {
                 val newcomer = parts.getOrElse(1) { return }
-                if (!onlineKnownMembers.contains(newcomer)) {
-                    onlineKnownMembers.add(newcomer)
-                }
-                messages.add(
-                    ChatMessage(sender = "", text = "$newcomer joined the encrypted room", isMe = false, isSystem = true)
-                )
-                // Quietly reply with our alias so the newcomer populates their member list
+                if (!onlineKnownMembers.contains(newcomer)) onlineKnownMembers.add(newcomer)
+                messages.add(ChatMessage(sender = "", text = "$newcomer joined the encrypted room", isMe = false, isSystem = true))
                 sendOnlineEncryptedFrame("$FRAME_PONG|$myUsername")
             }
 
             FRAME_PONG -> {
                 val existingMember = parts.getOrElse(1) { return }
-                if (!onlineKnownMembers.contains(existingMember)) {
-                    onlineKnownMembers.add(existingMember)
-                }
+                if (!onlineKnownMembers.contains(existingMember)) onlineKnownMembers.add(existingMember)
             }
 
             FRAME_BYE -> {
                 val departed = parts.getOrElse(1) { return }
                 onlineKnownMembers.remove(departed)
                 typingPeers.remove(departed)
-                messages.add(
-                    ChatMessage(sender = "", text = "$departed left the room", isMe = false, isSystem = true)
-                )
+                messages.add(ChatMessage(sender = "", text = "$departed left the room", isMe = false, isSystem = true))
             }
         }
     }
@@ -1974,27 +2504,27 @@ class MainActivity : ComponentActivity() {
         activeAesKey = null
         isOnlineConnected = false
         isOnlineConnecting = false
+        isOnlineReconnecting = false
         try {
             socket?.close(1000, "Leaving room")
         } catch (_: Exception) {
         }
     }
 
-    private fun handleOnlineDisconnect(notice: String) {
-        val wasInRoom = isInChatRoom && activeChatMode == TransportMode.ONLINE
-        teardownOnlineSocket(sendBye = false)
-        if (wasInRoom) {
-            wipeAllRamState()
-        }
-        showStatus(notice)
+    // =========================================================================
+    // UNIFIED CHAT ACTIONS
+    // =========================================================================
+
+    private fun cycleDisappearingTimer() {
+        val nextIdx = (ttlOptions.indexOf(selectedTtlSeconds) + 1) % ttlOptions.size
+        selectedTtlSeconds = ttlOptions[nextIdx]
+        val label = if (selectedTtlSeconds == 0) "Disappearing timer OFF" else "Messages will self-destruct in ${selectedTtlSeconds}s"
+        showStatus(label)
     }
 
-    // =========================================================================
-    // UNIFIED CHAT ACTIONS (ROUTES TO ONLINE OR OFFLINE)
-    // =========================================================================
-
     private fun sendChatMessage(text: String) {
-        val frame = "$FRAME_MSG|$myUsername|$text"
+        val ttl = selectedTtlSeconds
+        val frame = "$FRAME_MSG|$myUsername|$ttl|$text"
         if (frame.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES) {
             showStatus("Message exceeds packet size limit.")
             return
@@ -2009,7 +2539,8 @@ class MainActivity : ComponentActivity() {
         } else {
             sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
         }
-        messages.add(ChatMessage(sender = myUsername, text = text, isMe = true))
+        val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+        messages.add(ChatMessage(sender = myUsername, text = text, isMe = true, expiresAtMillis = expiresAt))
     }
 
     private fun sendTypingState(isTyping: Boolean) {
@@ -2028,14 +2559,17 @@ class MainActivity : ComponentActivity() {
         } else {
             sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
         }
+        closeAndShredViewingPhoto()
         typingPeers.clear()
         messages.clear()
-        messages.add(
-            ChatMessage(sender = "", text = "You wiped chat history from RAM on all devices", isMe = false, isSystem = true)
-        )
+        messages.add(ChatMessage(sender = "", text = "You wiped chat history from RAM on all devices", isMe = false, isSystem = true))
     }
 
     private fun leaveActiveChat() {
+        onlineManualLeave = true
+        mainHandler.removeCallbacksAndMessages(null)
+        SecrexKeepAliveService.stop(this)
+
         if (activeChatMode == TransportMode.ONLINE) {
             teardownOnlineSocket(sendBye = true)
             wipeAllRamState()
@@ -2053,6 +2587,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun wipeAllRamState() {
+        viewingPhotoMessageId = null
+        viewingPhotoBitmap = null
+        qrDialogPayload = null
         isInChatRoom = false
         isOfflineHost = false
         isOfflineRoomOpen = false
@@ -2077,6 +2614,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startHostingOfflineGroup() {
         if (!verifyOfflineReady()) return
+        requestNotificationPermissionIfNeeded()
         val alias = cleanAlias()
         val chosenRoom = offlineRoomNameInput.trim().replace("|", "_").ifBlank { "$alias's Room" }
 
@@ -2088,10 +2626,9 @@ class MainActivity : ComponentActivity() {
         messages.clear()
         offlineMemberLabels.clear()
         offlineMemberLabels.add("$alias (Host)")
-        messages.add(
-            ChatMessage(sender = "", text = "Local room '$chosenRoom' opened • RAM only", isMe = false, isSystem = true)
-        )
+        messages.add(ChatMessage(sender = "", text = "Local room '$chosenRoom' opened • RAM only", isMe = false, isSystem = true))
         isInChatRoom = true
+        SecrexKeepAliveService.start(this)
         startOfflineAdvertising()
     }
 
@@ -2122,7 +2659,6 @@ class MainActivity : ComponentActivity() {
     private fun startScanningOfflineGroups() {
         if (!verifyOfflineReady()) return
         cleanAlias()
-
         isOfflineHost = false
         isOfflineDiscovering = true
         offlineDiscoveredRooms.clear()
@@ -2146,6 +2682,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestJoinOfflineRoom(endpointId: String, roomLabel: String) {
+        requestNotificationPermissionIfNeeded()
         val alias = cleanAlias()
         Nearby.getConnectionsClient(this).stopDiscovery()
         isOfflineDiscovering = false
@@ -2188,7 +2725,6 @@ class MainActivity : ComponentActivity() {
         val roster = listOf("$myUsername (Host)") + offlineConnectedPeers.values.toList()
         offlineMemberLabels.clear()
         offlineMemberLabels.addAll(roster)
-
         val ids = offlineConnectedPeers.keys.toList()
         sendOfflineFrameToEndpoints(ids, "$FRAME_MEMBERS|${roster.joinToString(",")}")
         sendOfflineFrameToEndpoints(ids, "$FRAME_SYS|$notice")
@@ -2223,9 +2759,7 @@ class MainActivity : ComponentActivity() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
             offlineConnectingToName = null
             pendingAuthQueue.removeAll { it.endpointId == endpointId }
-            pendingAuthQueue.add(
-                PendingAuth(endpointId, info.endpointName, info.authenticationDigits)
-            )
+            pendingAuthQueue.add(PendingAuth(endpointId, info.endpointName, info.authenticationDigits))
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
@@ -2243,11 +2777,10 @@ class MainActivity : ComponentActivity() {
                     activeChatMode = TransportMode.OFFLINE
                     activeRoomName = peerName
                     isInChatRoom = true
+                    SecrexKeepAliveService.start(this@MainActivity)
                     typingPeers.clear()
                     messages.clear()
-                    messages.add(
-                        ChatMessage(sender = "", text = "Connected to '$activeRoomName' • RAM only", isMe = false, isSystem = true)
-                    )
+                    messages.add(ChatMessage(sender = "", text = "Connected to '$activeRoomName' • RAM only", isMe = false, isSystem = true))
                 }
             } else {
                 showStatus("Connection declined or timed out.")
@@ -2259,6 +2792,7 @@ class MainActivity : ComponentActivity() {
             if (isOfflineHost) {
                 handleOfflineMemberDeparture(endpointId)
             } else if (offlineConnectedPeers.containsKey(endpointId)) {
+                SecrexKeepAliveService.stop(this@MainActivity)
                 wipeAllRamState()
                 showStatus("Host closed the local room. Chat wiped.")
             }
@@ -2269,18 +2803,42 @@ class MainActivity : ComponentActivity() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
             val raw = payload.asBytes()?.toString(Charsets.UTF_8) ?: return
-            val parts = raw.split("|", limit = 3)
+            val parts = raw.split("|", limit = 4)
             val type = parts.firstOrNull() ?: return
 
             when (type) {
                 FRAME_MSG -> {
                     val sender = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { endpointId }
                     else parts.getOrElse(1) { "Peer" }
-                    val body = parts.getOrElse(2) { "" }
+                    val ttl = if (parts.size >= 4) parts[2].toIntOrNull() ?: 0 else 0
+                    val body = if (parts.size >= 4) parts[3] else parts.getOrElse(2) { "" }
                     typingPeers.remove(sender)
-                    messages.add(ChatMessage(sender = sender, text = body, isMe = false))
+                    val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+                    messages.add(ChatMessage(sender = sender, text = body, isMe = false, expiresAtMillis = expiresAt))
                     if (isOfflineHost) {
-                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_MSG|$sender|$body")
+                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_MSG|$sender|$ttl|$body")
+                    }
+                }
+
+                FRAME_PHOTO -> {
+                    val sender = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { endpointId }
+                    else parts.getOrElse(1) { "Peer" }
+                    val ttl = parts.getOrElse(2) { "0" }.toIntOrNull() ?: 0
+                    val b64 = parts.getOrElse(3) { return }
+                    typingPeers.remove(sender)
+                    val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+                    messages.add(
+                        ChatMessage(
+                            sender = sender,
+                            text = "View-Once Photo • Tap to reveal",
+                            isMe = false,
+                            expiresAtMillis = expiresAt,
+                            photoBase64 = b64,
+                            isPhotoCard = true
+                        )
+                    )
+                    if (isOfflineHost) {
+                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_PHOTO|$sender|$ttl|$b64")
                     }
                 }
 
@@ -2288,29 +2846,24 @@ class MainActivity : ComponentActivity() {
                     val typer = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { return }
                     else parts.getOrElse(1) { return }
                     typingPeers[typer] = true
-                    if (isOfflineHost) {
-                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_TYPE_ON|$typer")
-                    }
+                    if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_TYPE_ON|$typer")
                 }
 
                 FRAME_TYPE_OFF -> {
                     val typer = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { return }
                     else parts.getOrElse(1) { return }
                     typingPeers.remove(typer)
-                    if (isOfflineHost) {
-                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_TYPE_OFF|$typer")
-                    }
+                    if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_TYPE_OFF|$typer")
                 }
 
                 FRAME_NUKE -> {
                     val initiator = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { "Member" }
                     else parts.getOrElse(1) { "Member" }
+                    closeAndShredViewingPhoto()
                     typingPeers.clear()
                     messages.clear()
                     messages.add(ChatMessage(sender = "", text = "$initiator wiped local chat from RAM", isMe = false, isSystem = true))
-                    if (isOfflineHost) {
-                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_NUKE|$initiator")
-                    }
+                    if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_NUKE|$initiator")
                 }
 
                 FRAME_SYS -> {
@@ -2347,6 +2900,14 @@ class MainActivity : ComponentActivity() {
         val text = "Secrex Encrypted Room\nRoom Code: $roomCode\nPasskey: $passkey"
         clipboard.setPrimaryClip(ClipData.newPlainText("Secrex Invite", text))
         showStatus("Invite copied. Share it securely with your peer.")
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
     }
 
     private fun verifyOfflineReady(): Boolean {
