@@ -39,6 +39,8 @@ android {
 }
 
 dependencies {
+    implementation("androidx.fragment:fragment-ktx:1.8.8")
+    implementation("androidx.biometric:biometric:1.1.0")
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
     implementation("com.google.zxing:core:3.5.4")

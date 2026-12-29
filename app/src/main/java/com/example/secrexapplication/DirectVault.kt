@@ -13,22 +13,41 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class SecurityConfig(
+    val masterPinHash: String = "",
+    val duressPinHash: String = "",
+    val isLockEnabled: Boolean = false,
+    val biometricEnabled: Boolean = false,
+    val camouflageEnabled: Boolean = false,
+    val duressWipesVault: Boolean = false,
+    val autoLockSeconds: Int = 30
+)
+
 data class DirectContact(
     val channelId: String,
     val name: String,
     val pairSecret: String,
     val serverUrl: String,
     val peerFcmToken: String,
-    val isNameFixed: Boolean = false
+    val isNameFixed: Boolean = false,
+    val isGroup: Boolean = false,
+    val groupMemberTokens: List<String> = emptyList()
 ) {
     val channelHash: String
         get() = DirectVault.channelHashFor(channelId)
+
+    val allPeerTokens: List<String>
+        get() = (listOf(peerFcmToken) + groupMemberTokens)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
 }
 
 object DirectVault {
     private const val PREFS_NAME = "secrex_keystore_vault"
     private const val KEY_BLOB = "contacts_blob_v1"
     private const val KEY_MY_ALIAS = "my_alias_blob_v1"
+    private const val KEY_SECURITY = "security_cfg_v1"
     private const val KEYSTORE_ALIAS = "secrex_direct_vault_aes_v1"
     private const val GCM_IV_LEN = 12
     private const val GCM_TAG_BITS = 128
@@ -40,9 +59,51 @@ object DirectVault {
     }
 
     @Synchronized
+    fun loadSecurityConfig(context: Context): SecurityConfig {
+        val encrypted = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SECURITY, null) ?: return SecurityConfig()
+        val raw = decryptWithKeystore(encrypted) ?: return SecurityConfig()
+        return try {
+            val o = JSONObject(raw)
+            SecurityConfig(
+                masterPinHash = o.optString("m", ""),
+                duressPinHash = o.optString("d", ""),
+                isLockEnabled = o.optBoolean("on", false),
+                biometricEnabled = o.optBoolean("bio", false),
+                camouflageEnabled = o.optBoolean("camo", false),
+                duressWipesVault = o.optBoolean("wipe", false),
+                autoLockSeconds = o.optInt("t", 30)
+            )
+        } catch (_: Exception) {
+            SecurityConfig()
+        }
+    }
+
+    @Synchronized
+    fun saveSecurityConfig(context: Context, config: SecurityConfig) {
+        val obj = JSONObject()
+            .put("m", config.masterPinHash)
+            .put("d", config.duressPinHash)
+            .put("on", config.isLockEnabled)
+            .put("bio", config.biometricEnabled)
+            .put("camo", config.camouflageEnabled)
+            .put("wipe", config.duressWipesVault)
+            .put("t", config.autoLockSeconds)
+        val encrypted = encryptWithKeystore(obj.toString()) ?: return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_SECURITY, encrypted).apply()
+    }
+
+    @Synchronized
+    fun wipeAllContactsForDuress(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().remove(KEY_BLOB).apply()
+    }
+
+    @Synchronized
     fun loadMyAlias(context: Context): String? {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val encrypted = prefs.getString(KEY_MY_ALIAS, null) ?: return null
+        val encrypted = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_MY_ALIAS, null) ?: return null
         return decryptWithKeystore(encrypted)?.takeIf { it.isNotBlank() }
     }
 
@@ -52,15 +113,13 @@ object DirectVault {
         if (clean.isBlank()) return
         val encrypted = encryptWithKeystore(clean) ?: return
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_MY_ALIAS, encrypted)
-            .apply()
+            .edit().putString(KEY_MY_ALIAS, encrypted).apply()
     }
 
     @Synchronized
     fun loadContacts(context: Context): List<DirectContact> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val encrypted = prefs.getString(KEY_BLOB, null) ?: return emptyList()
+        val encrypted = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BLOB, null) ?: return emptyList()
         val jsonText = decryptWithKeystore(encrypted) ?: return emptyList()
         return try {
             val array = JSONArray(jsonText)
@@ -68,8 +127,16 @@ object DirectVault {
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
                     val savedName = obj.getString("name")
-                    // Existing paired contacts (non-placeholder) default to fixed so reconnects don't overwrite them
                     val fixed = obj.optBoolean("fixed", savedName != "Pending Contact")
+                    val tokensJson = obj.optJSONArray("gtokens")
+                    val groupTokens = buildList {
+                        if (tokensJson != null) {
+                            for (j in 0 until tokensJson.length()) {
+                                val t = tokensJson.optString(j, "")
+                                if (t.isNotBlank()) add(t)
+                            }
+                        }
+                    }
                     add(
                         DirectContact(
                             channelId = obj.getString("id"),
@@ -77,7 +144,9 @@ object DirectVault {
                             pairSecret = obj.getString("secret"),
                             serverUrl = obj.getString("url"),
                             peerFcmToken = obj.optString("token", ""),
-                            isNameFixed = fixed
+                            isNameFixed = fixed,
+                            isGroup = obj.optBoolean("grp", false),
+                            groupMemberTokens = groupTokens
                         )
                     )
                 }
@@ -93,14 +162,13 @@ object DirectVault {
         val idx = current.indexOfFirst { it.channelId.equals(contact.channelId, ignoreCase = true) }
         if (idx >= 0) {
             val existing = current[idx]
-            val finalName = if (existing.isNameFixed) {
-                existing.name
-            } else {
-                makeUniqueName(current, contact.name, excludeChannelId = contact.channelId)
-            }
+            val finalName = if (existing.isNameFixed) existing.name
+            else makeUniqueName(current, contact.name, excludeChannelId = contact.channelId)
+            val mergedTokens = (existing.groupMemberTokens + contact.groupMemberTokens).distinct()
             current[idx] = contact.copy(
                 name = finalName,
-                isNameFixed = existing.isNameFixed || contact.isNameFixed
+                isNameFixed = existing.isNameFixed || contact.isNameFixed,
+                groupMemberTokens = mergedTokens
             )
         } else {
             val uniqueName = makeUniqueName(current, contact.name)
@@ -110,10 +178,6 @@ object DirectVault {
         return current
     }
 
-    /**
-     * Renames a Direct contact to a user-chosen unique name and locks it permanently
-     * against remote alias overwrites. Returns Pair(updatedContacts, errorMessage).
-     */
     @Synchronized
     fun renameContact(
         context: Context,
@@ -121,42 +185,31 @@ object DirectVault {
         proposedName: String
     ): Pair<List<DirectContact>?, String?> {
         val clean = proposedName.trim().replace("|", "_").replace(",", "_")
-        if (clean.isBlank()) {
-            return null to "Enter a name for this contact."
-        }
-        if (clean.length > 24) {
-            return null to "Name must be 24 characters or fewer."
-        }
+        if (clean.isBlank()) return null to "Enter a name for this contact."
+        if (clean.length > 24) return null to "Name must be 24 characters or fewer."
 
         val current = loadContacts(context).toMutableList()
         val idx = current.indexOfFirst { it.channelId.equals(channelId, ignoreCase = true) }
-        if (idx < 0) {
-            return null to "Contact not found."
-        }
+        if (idx < 0) return null to "Contact not found."
 
         val duplicate = current.any {
             !it.channelId.equals(channelId, ignoreCase = true) &&
                     it.name.trim().equals(clean, ignoreCase = true)
         }
-        if (duplicate) {
-            return null to "\"$clean\" is already used by another contact. Pick a unique name."
-        }
+        if (duplicate) return null to "\"$clean\" is already used. Pick a unique name."
 
         current[idx] = current[idx].copy(name = clean, isNameFixed = true)
         persistContacts(context, current)
         return current to null
     }
 
-    /**
-     * Silently updates the peer's FCM push token.
-     * NEVER overwrites a contact's name once it is fixed.
-     */
     @Synchronized
     fun updatePeerDetails(
         context: Context,
         channelId: String,
         fallbackInitialName: String? = null,
-        newFcmToken: String? = null
+        newFcmToken: String? = null,
+        myOwnToken: String? = null
     ): List<DirectContact> {
         val current = loadContacts(context).toMutableList()
         val idx = current.indexOfFirst { it.channelId.equals(channelId, ignoreCase = true) }
@@ -164,15 +217,21 @@ object DirectVault {
             val existing = current[idx]
             val resolvedName = if (!existing.isNameFixed && !fallbackInitialName.isNullOrBlank()) {
                 makeUniqueName(current, fallbackInitialName, excludeChannelId = channelId)
-            } else {
-                existing.name
-            }
+            } else existing.name
             val nowFixed = existing.isNameFixed || !fallbackInitialName.isNullOrBlank()
-            val updated = existing.copy(
-                name = resolvedName,
-                isNameFixed = nowFixed,
-                peerFcmToken = if (!newFcmToken.isNullOrBlank()) newFcmToken else existing.peerFcmToken
-            )
+            val validToken = newFcmToken?.takeIf { it.isNotBlank() && it != myOwnToken }
+
+            val updated = if (existing.isGroup) {
+                val merged = if (validToken != null) (existing.groupMemberTokens + validToken).distinct()
+                else existing.groupMemberTokens
+                existing.copy(name = resolvedName, isNameFixed = nowFixed, groupMemberTokens = merged)
+            } else {
+                existing.copy(
+                    name = resolvedName,
+                    isNameFixed = nowFixed,
+                    peerFcmToken = validToken ?: existing.peerFcmToken
+                )
+            }
             current[idx] = updated
             persistContacts(context, current)
         }
@@ -186,13 +245,11 @@ object DirectVault {
         return updated
     }
 
-    fun findByChannelId(context: Context, channelId: String): DirectContact? {
-        return loadContacts(context).firstOrNull { it.channelId.equals(channelId, ignoreCase = true) }
-    }
+    fun findByChannelId(context: Context, channelId: String): DirectContact? =
+        loadContacts(context).firstOrNull { it.channelId.equals(channelId, ignoreCase = true) }
 
-    fun findByChannelHash(context: Context, channelHash: String): DirectContact? {
-        return loadContacts(context).firstOrNull { it.channelHash.equals(channelHash, ignoreCase = true) }
-    }
+    fun findByChannelHash(context: Context, channelHash: String): DirectContact? =
+        loadContacts(context).firstOrNull { it.channelHash.equals(channelHash, ignoreCase = true) }
 
     private fun makeUniqueName(
         contacts: List<DirectContact>,
@@ -206,15 +263,15 @@ object DirectVault {
             .toSet()
         if (base.lowercase() !in taken) return base
         var suffix = 2
-        while ("$base ($suffix)".lowercase() in taken) {
-            suffix++
-        }
+        while ("$base ($suffix)".lowercase() in taken) suffix++
         return "$base ($suffix)"
     }
 
     private fun persistContacts(context: Context, contacts: List<DirectContact>) {
         val array = JSONArray()
         contacts.forEach { c ->
+            val gTokens = JSONArray()
+            c.groupMemberTokens.forEach { gTokens.put(it) }
             array.put(
                 JSONObject()
                     .put("id", c.channelId)
@@ -223,13 +280,13 @@ object DirectVault {
                     .put("url", c.serverUrl)
                     .put("token", c.peerFcmToken)
                     .put("fixed", c.isNameFixed)
+                    .put("grp", c.isGroup)
+                    .put("gtokens", gTokens)
             )
         }
         val encrypted = encryptWithKeystore(array.toString()) ?: return
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_BLOB, encrypted)
-            .apply()
+            .edit().putString(KEY_BLOB, encrypted).apply()
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -249,32 +306,30 @@ object DirectVault {
         return keyGen.generateKey()
     }
 
-    private fun encryptWithKeystore(plaintext: String): String? {
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(iv.size + encrypted.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
-            Base64.encodeToString(combined, Base64.NO_WRAP)
-        } catch (_: Exception) {
-            null
-        }
+    private fun encryptWithKeystore(plaintext: String): String? = try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + encrypted.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
+        Base64.encodeToString(combined, Base64.NO_WRAP)
+    } catch (_: Exception) {
+        null
     }
 
-    private fun decryptWithKeystore(encoded: String): String? {
-        return try {
-            val combined = Base64.decode(encoded, Base64.NO_WRAP)
-            if (combined.size <= GCM_IV_LEN) return null
+    private fun decryptWithKeystore(encoded: String): String? = try {
+        val combined = Base64.decode(encoded, Base64.NO_WRAP)
+        if (combined.size <= GCM_IV_LEN) null
+        else {
             val iv = combined.copyOfRange(0, GCM_IV_LEN)
             val ciphertext = combined.copyOfRange(GCM_IV_LEN, combined.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        } catch (_: Exception) {
-            null
         }
+    } catch (_: Exception) {
+        null
     }
 }
