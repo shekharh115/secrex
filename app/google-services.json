@@ -7,6 +7,25 @@
   "client": [
     {
       "client_info": {
+        "mobilesdk_app_id": "1:763421012341:android:f751114141547436c7e33c",
+        "android_client_info": {
+          "package_name": "app.secrex.messenger"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCEcKpTEQOUpp7VrIIUuNZpoCs-VNTFTiM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
         "mobilesdk_app_id": "1:763421012341:android:f3911ae7f1af1a8ac7e33c",
         "android_client_info": {
           "package_name": "com.example.secrexapplication"

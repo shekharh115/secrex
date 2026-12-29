@@ -135,8 +135,8 @@ object SecrexSecurityHelper {
 
     fun applyLauncherCamouflage(context: Context, enabled: Boolean) {
         val pm = context.packageManager
-        val normal = ComponentName(context, "${context.packageName}.SecrexLauncherAlias")
-        val calc = ComponentName(context, "${context.packageName}.CalculatorLauncherAlias")
+        val normal = ComponentName(context.packageName, "com.example.secrexapplication.SecrexLauncherAlias")
+        val calc = ComponentName(context.packageName, "com.example.secrexapplication.CalculatorLauncherAlias")
         pm.setComponentEnabledSetting(
             normal,
             if (enabled) PackageManager.COMPONENT_ENABLED_STATE_DISABLED else PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
