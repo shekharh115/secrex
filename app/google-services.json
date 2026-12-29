@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "763421012341",
+    "project_id": "secrex-cd3f0",
+    "storage_bucket": "secrex-cd3f0.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:763421012341:android:f3911ae7f1af1a8ac7e33c",
+        "android_client_info": {
+          "package_name": "com.example.secrexapplication"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCEcKpTEQOUpp7VrIIUuNZpoCs-VNTFTiM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

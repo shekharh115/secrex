@@ -72,7 +72,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -138,6 +140,7 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -179,6 +182,8 @@ private val AccentEmerald = Color(0xFF00E676)
 private val AccentEmeraldDark = Color(0xFF003D20)
 private val AccentCyan = Color(0xFF38BDF8)
 private val AccentCyanDark = Color(0xFF0B2C3D)
+private val AccentViolet = Color(0xFFA78BFA)
+private val AccentVioletDark = Color(0xFF211738)
 private val DangerRed = Color(0xFFFF5252)
 private val DangerRedBg = Color(0xFF2E1418)
 private val WarnAmber = Color(0xFFFFB74D)
@@ -211,7 +216,7 @@ private val SecrexColorScheme = darkColorScheme(
 )
 
 // === MODES & DATA MODELS ===
-enum class TransportMode { ONLINE, OFFLINE }
+enum class TransportMode { DIRECT, ONLINE, OFFLINE }
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -286,17 +291,12 @@ private object SecrexCrypto {
         }
     }
 
-    fun randomRoomCode(): String {
+    fun randomToken(length: Int): String {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        return (1..6).map { chars[secureRandom.nextInt(chars.length)] }.joinToString("")
+        return (1..length).map { chars[secureRandom.nextInt(chars.length)] }.joinToString("")
     }
 
-    fun randomPasskey(): String {
-        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        return (1..8).map { chars[secureRandom.nextInt(chars.length)] }.joinToString("")
-    }
-
-    fun generateQrBitmap(content: String, sizePx: Int = 600): Bitmap? {
+    fun generateQrBitmap(content: String, sizePx: Int = 640): Bitmap? {
         return try {
             val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
             val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
@@ -329,9 +329,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         const val FRAME_HELLO = "HELLO"
         const val FRAME_PONG = "PONG"
         const val FRAME_BYE = "BYE"
+        const val FRAME_PAIR_ACK = "PAIR_ACK"
+        const val FRAME_TOKEN_SYNC = "TOKEN_SYNC"
 
         const val MAX_TEXT_BYTES = 28_000
-        const val MAX_PHOTO_RAW_BYTES = 18_000 // Fits cleanly in both Offline (32KB) and Online (64KB) caps
+        const val MAX_PHOTO_RAW_BYTES = 18_000
         const val MAX_RECONNECT_ATTEMPTS = 5
     }
 
@@ -347,8 +349,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     // === SHARED RAM-ONLY STATE ===
-    private var selectedMode by mutableStateOf(TransportMode.ONLINE)
-    private var activeChatMode by mutableStateOf(TransportMode.ONLINE)
+    private var selectedMode by mutableStateOf(TransportMode.DIRECT)
+    private var activeChatMode by mutableStateOf(TransportMode.DIRECT)
     private var isInChatRoom by mutableStateOf(false)
     private var myUsername by mutableStateOf(generateCodename())
     private var activeRoomName by mutableStateOf("Secrex Room")
@@ -367,18 +369,31 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var lastShakeTime = 0L
     private var shakeCount = 0
 
-    // View-Once Photo Viewer State (RAM-only)
+    // View-Once Photo Viewer State
     private var viewingPhotoMessageId by mutableStateOf<String?>(null)
     private var viewingPhotoBitmap by mutableStateOf<Bitmap?>(null)
     private var isCompressingPhoto by mutableStateOf(false)
 
-    // QR Code Preview State
+    // QR Dialog State
+    private var qrDialogTitle by mutableStateOf("")
+    private var qrDialogSubtitle by mutableStateOf("")
     private var qrDialogPayload by mutableStateOf<String?>(null)
+    private var isPairingQrActive by mutableStateOf(false)
+    private var pairingListenerSocket: WebSocket? = null
+    private var pendingPairContact: DirectContact? = null
 
-    // === ONLINE E2EE RELAY STATE ===
+    // === DIRECT CONTACTS + UNIQUE RENAME + FCM STATE ===
+    private val directContacts = mutableStateListOf<DirectContact>()
+    private var activeDirectContact by mutableStateOf<DirectContact?>(null)
+    private var contactBeingRenamed by mutableStateOf<DirectContact?>(null)
+    private var myFcmToken by mutableStateOf("")
+    private var autoPingOnDirectOpen = false
+    private var pendingPairAckToSend = false
+
+    // === ONLINE / DIRECT WEBSOCKET RELAY STATE ===
     private var relayUrlInput by mutableStateOf(DEFAULT_RELAY_URL)
-    private var onlineRoomCodeInput by mutableStateOf(SecrexCrypto.randomRoomCode())
-    private var onlinePasskeyInput by mutableStateOf(SecrexCrypto.randomPasskey())
+    private var onlineRoomCodeInput by mutableStateOf(SecrexCrypto.randomToken(6))
+    private var onlinePasskeyInput by mutableStateOf(SecrexCrypto.randomToken(8))
     private var isOnlineConnecting by mutableStateOf(false)
     private var isOnlineConnected by mutableStateOf(false)
     private var isOnlineReconnecting by mutableStateOf(false)
@@ -390,6 +405,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var activeOnlineRoomCode = ""
     private var activeOnlinePasskey = ""
     private var activeOnlineWsUrl = ""
+    private var activeRoomHash = ""
     private var onlineManualLeave = false
     private var reconnectAttempts = 0
 
@@ -410,7 +426,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var isWifiOn by mutableStateOf(true)
     private var isLocationOn by mutableStateOf(true)
 
-    // === ACTIVITY RESULT LAUNCHERS ===
+    // === ACTIVITY LAUNCHERS ===
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -422,7 +438,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Keep-alive service still runs cleanly regardless */ }
+    ) {}
 
     private val photoPickerLauncher = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -435,22 +451,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Block screenshots, screen recording, and Recent Apps preview thumbnails
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
-
-        // Block Android Autofill & password-manager scraping across all inputs
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+
+        // Restore user's saved alias if they previously set one
+        DirectVault.loadMyAlias(this)?.let { savedAlias ->
+            myUsername = savedAlias
         }
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         permissionsGranted = hasAllOfflinePermissions()
         refreshRadioStatus()
-
-        // Silently wake up Render free-tier server in the background if pre-configured
+        reloadDirectContacts()
+        fetchMyFcmToken()
+        requestNotificationPermissionIfNeeded()
         pingRelayServerInBackground()
 
         setContent {
@@ -458,6 +477,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 SecrexApp()
             }
         }
+
+        handlePingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePingIntent(intent)
     }
 
     override fun onResume() {
@@ -476,6 +503,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         super.onDestroy()
         mainHandler.removeCallbacksAndMessages(null)
         onlineManualLeave = true
+        closePairingListener()
         SecrexKeepAliveService.stop(this)
         teardownOnlineSocket(sendBye = true)
         try {
@@ -489,7 +517,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         wipeAllRamState()
     }
 
-    // === SHAKE-TO-NUKE ACCELEROMETER LISTENER ===
+    private fun handlePingIntent(incoming: Intent?) {
+        val channelId = incoming?.getStringExtra(SecrexMessagingService.EXTRA_DIRECT_CHANNEL_ID) ?: return
+        incoming.removeExtra(SecrexMessagingService.EXTRA_DIRECT_CHANNEL_ID)
+        val contact = DirectVault.findByChannelId(this, channelId) ?: return
+        if (isInChatRoom && activeDirectContact?.channelId == contact.channelId) return
+        if (isInChatRoom) leaveActiveChat()
+        openDirectContactChat(contact = contact, autoPingPeer = false, sendPairAck = false)
+    }
+
+    private fun fetchMyFcmToken() {
+        try {
+            FirebaseMessaging.getInstance().token
+                .addOnSuccessListener { token ->
+                    if (!token.isNullOrBlank()) {
+                        myFcmToken = token
+                    }
+                }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun reloadDirectContacts() {
+        directContacts.clear()
+        directContacts.addAll(DirectVault.loadContacts(this))
+    }
+
+    // === SHAKE-TO-NUKE ===
     private fun registerShakeSensor() {
         val manager = sensorManager ?: return
         manager.unregisterListener(this)
@@ -509,10 +563,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         if (gForce > 2.75f) {
             val now = System.currentTimeMillis()
-            if (now - lastShakeTime < 260L) return // Ignore same shake impulse
-            if (now - lastShakeTime > 1000L) {
-                shakeCount = 0
-            }
+            if (now - lastShakeTime < 260L) return
+            if (now - lastShakeTime > 1000L) shakeCount = 0
             lastShakeTime = now
             shakeCount++
             if (shakeCount >= 2) {
@@ -527,14 +579,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun triggerPanicWipeAndExit() {
         try {
             val frame = "$FRAME_NUKE|$myUsername"
-            if (activeChatMode == TransportMode.ONLINE) {
-                sendOnlineEncryptedFrame(frame)
-            } else {
+            if (activeChatMode == TransportMode.OFFLINE) {
                 sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+            } else {
+                sendOnlineEncryptedFrame(frame)
             }
         } catch (_: Exception) {
         }
         onlineManualLeave = true
+        closePairingListener()
         SecrexKeepAliveService.stop(this)
         teardownOnlineSocket(sendBye = true)
         try {
@@ -587,7 +640,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
         }
 
-        // Offline PIN Approval Dialog
         pendingAuthQueue.firstOrNull()?.let { pending ->
             AuthPinDialog(
                 pending = pending,
@@ -595,12 +647,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             )
         }
 
-        // QR Code Invite Dialog
         qrDialogPayload?.let { payload ->
-            QrInviteDialog(payload = payload, onDismiss = { qrDialogPayload = null })
+            QrDialog(
+                title = qrDialogTitle,
+                subtitle = qrDialogSubtitle,
+                payload = payload,
+                showSaveAndWait = isPairingQrActive,
+                onSaveAndWait = { savePendingPairAndClose() },
+                onDismiss = { dismissQrDialog() }
+            )
         }
 
-        // View-Once Photo Fullscreen Viewer (Shreds bitmap from RAM on dismiss)
+        // Rename Direct Contact (Unique Name) Dialog
+        contactBeingRenamed?.let { target ->
+            RenameContactDialog(
+                contact = target,
+                onDismiss = { contactBeingRenamed = null }
+            )
+        }
+
         val photoBmp = viewingPhotoBitmap
         if (viewingPhotoMessageId != null && photoBmp != null) {
             ViewOncePhotoViewer(
@@ -610,10 +675,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
-    // === LOBBY SCREEN ===
+    // === LOBBY SCREEN (DIRECT | ONLINE | OFFLINE) ===
     @Composable
     private fun LobbyScreen() {
         val isBusy = isOnlineConnecting || isOfflineDiscovering || offlineConnectingToName != null
+
+        val headerAccent = when (selectedMode) {
+            TransportMode.DIRECT -> AccentViolet
+            TransportMode.ONLINE -> AccentCyan
+            TransportMode.OFFLINE -> AccentEmerald
+        }
+        val headerBg = when (selectedMode) {
+            TransportMode.DIRECT -> AccentVioletDark
+            TransportMode.ONLINE -> AccentCyanDark
+            TransportMode.OFFLINE -> AccentEmeraldDark
+        }
 
         Column(
             modifier = Modifier
@@ -623,7 +699,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp)
         ) {
-            // Top Brand Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -634,20 +709,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         modifier = Modifier
                             .size(40.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (selectedMode == TransportMode.ONLINE) AccentCyanDark else AccentEmeraldDark)
-                            .border(
-                                1.dp,
-                                (if (selectedMode == TransportMode.ONLINE) AccentCyan else AccentEmerald).copy(alpha = 0.45f),
-                                RoundedCornerShape(12.dp)
-                            ),
+                            .background(headerBg)
+                            .border(1.dp, headerAccent.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = "Secrex",
-                            tint = if (selectedMode == TransportMode.ONLINE) AccentCyan else AccentEmerald,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Icon(Icons.Default.Lock, "Secrex", tint = headerAccent, modifier = Modifier.size(20.dp))
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
@@ -659,14 +725,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             letterSpacing = 2.sp
                         )
                         Text(
-                            text = if (selectedMode == TransportMode.ONLINE) {
-                                "ONLINE E2EE • ZERO LOGS"
-                            } else {
-                                "OFFLINE MESH • RAM ONLY"
+                            text = when (selectedMode) {
+                                TransportMode.DIRECT -> "DIRECT PING • WAKE-UP PUSH"
+                                TransportMode.ONLINE -> "ONLINE E2EE • ZERO LOGS"
+                                TransportMode.OFFLINE -> "OFFLINE MESH • RAM ONLY"
                             },
                             color = TextSecondary,
                             fontSize = 11.sp,
-                            letterSpacing = 1.sp
+                            letterSpacing = 0.9.sp
                         )
                     }
                 }
@@ -675,15 +741,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     isOnlineConnecting -> "LINKING" to WarnAmber
                     offlineConnectingToName != null -> "PAIRING" to WarnAmber
                     isOfflineDiscovering -> "SCANNING" to AccentCyan
-                    selectedMode == TransportMode.ONLINE -> "INTERNET" to AccentCyan
+                    selectedMode == TransportMode.DIRECT && myFcmToken.isNotBlank() -> "PUSH ON" to AccentEmerald
+                    selectedMode == TransportMode.DIRECT -> "DIRECT" to AccentViolet
+                    selectedMode == TransportMode.ONLINE -> "ROOMS" to AccentCyan
                     else -> "LOCAL" to AccentEmerald
                 }
                 StatusPill(text = pillText, color = pillColor)
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Mode Switcher
             Surface(
                 color = SurfaceDark,
                 shape = RoundedCornerShape(14.dp),
@@ -692,7 +759,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             ) {
                 Row(modifier = Modifier.padding(4.dp)) {
                     ModeTabButton(
-                        title = "Online E2EE",
+                        title = "Direct",
+                        selected = selectedMode == TransportMode.DIRECT,
+                        accent = AccentViolet,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            stopOfflineDiscoveryOnly()
+                            selectedMode = TransportMode.DIRECT
+                            reloadDirectContacts()
+                        }
+                    )
+                    ModeTabButton(
+                        title = "Rooms",
                         selected = selectedMode == TransportMode.ONLINE,
                         accent = AccentCyan,
                         enabled = !isBusy,
@@ -703,7 +782,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         }
                     )
                     ModeTabButton(
-                        title = "Offline Local",
+                        title = "Offline",
                         selected = selectedMode == TransportMode.OFFLINE,
                         accent = AccentEmerald,
                         enabled = !isBusy,
@@ -719,16 +798,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Alias + Shake-to-Nuke Card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = SurfaceDark,
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, BorderSubtle)
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = "TEMPORARY ALIAS",
+                        text = "YOUR ALIAS (SAVED ON DEVICE)",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -738,24 +816,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = myUsername,
-                            onValueChange = { if (it.length <= 20) myUsername = it },
+                            onValueChange = {
+                                if (it.length <= 20) {
+                                    myUsername = it
+                                    if (it.isNotBlank()) DirectVault.saveMyAlias(this@MainActivity, it)
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                             singleLine = true,
                             enabled = !isBusy,
-                            placeholder = { Text("Enter stealth alias...", color = TextSecondary) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = if (selectedMode == TransportMode.ONLINE) AccentCyan else AccentEmerald
-                                )
-                            },
+                            placeholder = { Text("Enter your name or alias...", color = TextSecondary) },
+                            leadingIcon = { Icon(Icons.Default.Person, null, tint = headerAccent) },
                             shape = RoundedCornerShape(12.dp),
                             colors = stealthFieldColors()
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         IconButton(
-                            onClick = { myUsername = generateCodename() },
+                            onClick = {
+                                val randomName = generateCodename()
+                                myUsername = randomName
+                                DirectVault.saveMyAlias(this@MainActivity, randomName)
+                            },
                             enabled = !isBusy,
                             modifier = Modifier
                                 .size(50.dp)
@@ -763,14 +844,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 .background(SurfaceElevated)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Random Alias",
+                                Icons.Default.Refresh,
+                                "Random Alias",
                                 tint = if (!isBusy) AccentCyan else TextSecondary.copy(alpha = 0.4f)
                             )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -778,17 +859,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Shake-to-Nuke Panic Wipe",
-                                color = TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "Shake twice sharply in chat to wipe RAM & exit",
-                                color = TextSecondary,
-                                fontSize = 11.sp
-                            )
+                            Text("Shake-to-Nuke Panic Wipe", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("Shake twice sharply in chat to wipe RAM & exit", color = TextSecondary, fontSize = 11.sp)
                         }
                         Switch(
                             checked = shakeToNukeEnabled,
@@ -796,10 +868,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 shakeToNukeEnabled = enabled
                                 registerShakeSensor()
                             },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = BgDark,
-                                checkedTrackColor = AccentEmerald
-                            )
+                            colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = AccentEmerald)
                         )
                     }
                 }
@@ -807,20 +876,235 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            if (selectedMode == TransportMode.ONLINE) {
-                OnlineLobbySection()
-            } else {
-                OfflineLobbySection()
+            when (selectedMode) {
+                TransportMode.DIRECT -> DirectLobbySection()
+                TransportMode.ONLINE -> OnlineLobbySection()
+                TransportMode.OFFLINE -> OfflineLobbySection()
             }
         }
     }
 
-    // === ONLINE E2EE LOBBY SECTION ===
+    // === DIRECT CONTACTS LOBBY SECTION ===
+    @Composable
+    private fun DirectLobbySection() {
+        var showServerConfig by remember { mutableStateOf(relayUrlInput.contains("YOUR-RELAY-APP")) }
+        var contactToDelete by remember { mutableStateOf<DirectContact?>(null) }
+
+        if (isOnlineConnecting) {
+            ConnectingBanner()
+            return
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = { startDirectContactPairing() },
+                modifier = Modifier
+                    .weight(1.1f)
+                    .height(52.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = BgDark)
+            ) {
+                Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Pair Contact", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            }
+
+            OutlinedButton(
+                onClick = { launchQrScanner() },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(52.dp),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.5.dp, AccentEmerald),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentEmerald)
+            ) {
+                Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Scan QR", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "PAIRED CONTACTS (${directContacts.size})",
+                color = AccentViolet,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp
+            )
+            Text(
+                text = if (showServerConfig) "Hide Server URL" else "Server URL",
+                color = TextSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showServerConfig = !showServerConfig }
+                    .padding(vertical = 4.dp, horizontal = 4.dp)
+            )
+        }
+
+        if (showServerConfig) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = relayUrlInput,
+                onValueChange = { relayUrlInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("wss://your-app.onrender.com", color = TextSecondary) },
+                shape = RoundedCornerShape(12.dp),
+                colors = stealthFieldColors()
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (directContacts.isEmpty()) {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text("No Paired Contacts Yet", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    PrivacyFeatureRow("Tap 'Pair Contact' on Phone 1 and 'Scan QR' on Phone 2")
+                    PrivacyFeatureRow("Set a fixed unique name for each contact (never overwritten)")
+                    PrivacyFeatureRow("Wakes up closed phones with a stealth notification")
+                    PrivacyFeatureRow("Only keys are stored in Android Keystore • Zero chat logs")
+                }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                directContacts.forEach { contact ->
+                    DirectContactCard(
+                        contact = contact,
+                        onOpenAndPing = {
+                            openDirectContactChat(contact = contact, autoPingPeer = true, sendPairAck = false)
+                        },
+                        onRename = { contactBeingRenamed = contact },
+                        onDelete = { contactToDelete = contact }
+                    )
+                }
+            }
+        }
+
+        contactToDelete?.let { target ->
+            AlertDialog(
+                onDismissRequest = { contactToDelete = null },
+                containerColor = SurfaceDark,
+                titleContentColor = TextPrimary,
+                textContentColor = TextSecondary,
+                title = { Text("Unpair ${target.name}?", fontWeight = FontWeight.Bold) },
+                text = { Text("Deletes their encryption keys from your phone's Keystore. You will need to scan QR again to reconnect.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            directContacts.clear()
+                            directContacts.addAll(DirectVault.deleteContact(this, target.channelId))
+                            contactToDelete = null
+                            showStatus("Contact unpaired & keys erased.")
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.White)
+                    ) { Text("Unpair") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { contactToDelete = null }) { Text("Cancel", color = TextSecondary) }
+                }
+            )
+        }
+    }
+
+    @Composable
+    private fun DirectContactCard(
+        contact: DirectContact,
+        onOpenAndPing: () -> Unit,
+        onRename: () -> Unit,
+        onDelete: () -> Unit
+    ) {
+        val accent = senderColorFor(contact.name)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(onClick = onOpenAndPing),
+            color = SurfaceDark,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, BorderSubtle)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(SurfaceElevated)
+                        .border(1.5.dp, accent.copy(alpha = 0.7f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = contact.name.take(1).uppercase(),
+                        color = accent,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = contact.name,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (contact.peerFcmToken.isNotBlank()) "Wake-Up Ping Ready • Tap to chat"
+                        else "Awaiting peer sync • Tap to connect",
+                        color = if (contact.peerFcmToken.isNotBlank()) AccentEmerald else WarnAmber,
+                        fontSize = 11.sp
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AccentViolet.copy(alpha = 0.16f))
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Notifications, null, tint = AccentViolet, modifier = Modifier.size(13.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Ping", color = AccentViolet, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                    }
+                }
+                IconButton(onClick = onRename, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.Edit, "Set Unique Name", tint = AccentCyan, modifier = Modifier.size(17.dp))
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Delete, "Unpair", tint = TextSecondary.copy(alpha = 0.7f), modifier = Modifier.size(17.dp))
+                }
+            }
+        }
+    }
+
+    // === ONLINE ROOMS LOBBY SECTION ===
     @Composable
     private fun OnlineLobbySection() {
-        var showServerConfig by remember {
-            mutableStateOf(relayUrlInput.contains("YOUR-RELAY-APP"))
-        }
+        var showServerConfig by remember { mutableStateOf(relayUrlInput.contains("YOUR-RELAY-APP")) }
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -834,13 +1118,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "ENCRYPTED INTERNET ROOM",
-                        color = AccentCyan,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.2.sp
-                    )
+                    Text("TEMPORARY ENCRYPTED ROOM", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
                     Text(
                         text = "Generate New",
                         color = AccentEmerald,
@@ -849,8 +1127,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(enabled = !isOnlineConnecting) {
-                                onlineRoomCodeInput = SecrexCrypto.randomRoomCode()
-                                onlinePasskeyInput = SecrexCrypto.randomPasskey()
+                                onlineRoomCodeInput = SecrexCrypto.randomToken(6)
+                                onlinePasskeyInput = SecrexCrypto.randomToken(8)
                                 showStatus("Fresh Room Code & Passkey generated.")
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -858,7 +1136,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
-
                 Text("ROOM CODE", color = TextSecondary, fontSize = 10.sp, letterSpacing = 1.sp)
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
@@ -876,8 +1153,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
-
-                Text("SECRET PASSKEY (NEVER SENT TO SERVER)", color = TextSecondary, fontSize = 10.sp, letterSpacing = 1.sp)
+                Text("SECRET PASSKEY", color = TextSecondary, fontSize = 10.sp, letterSpacing = 1.sp)
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = onlinePasskeyInput,
@@ -892,8 +1168,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
-
-                // Quick Invite Actions: Show QR / Copy Invite / Server URL
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -903,12 +1177,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         text = if (showServerConfig) "Hide Server URL" else "Server URL",
                         color = TextSecondary,
                         fontSize = 12.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { showServerConfig = !showServerConfig }
-                            .padding(vertical = 4.dp)
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { showServerConfig = !showServerConfig }.padding(vertical = 4.dp)
                     )
-
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "Show QR",
@@ -918,7 +1188,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(AccentEmerald.copy(alpha = 0.14f))
-                                .clickable { openQrInviteFor(onlineRoomCodeInput, onlinePasskeyInput, relayUrlInput) }
+                                .clickable { openRoomQrInvite(onlineRoomCodeInput, onlinePasskeyInput, relayUrlInput) }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                         Text(
@@ -937,14 +1207,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
                 if (showServerConfig) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "RELAY SERVER URL (WSS://)",
-                        color = WarnAmber,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
                     OutlinedTextField(
                         value = relayUrlInput,
                         onValueChange = { relayUrlInput = it },
@@ -962,63 +1224,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         Spacer(modifier = Modifier.height(14.dp))
 
         if (isOnlineConnecting) {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    CircularProgressIndicator(color = AccentCyan, strokeWidth = 3.dp)
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = "Deriving AES-256 key & linking...",
-                        color = TextPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 15.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Free servers can take 15–25s if waking from sleep.",
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    TextButton(onClick = { cancelOnlineConnect() }) {
-                        Text("Cancel", color = DangerRed)
-                    }
-                }
-            }
+            ConnectingBanner()
         } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
-                    onClick = { connectOnlineRoom(isReconnect = false) },
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .height(54.dp),
+                    onClick = { connectTemporaryOnlineRoom() },
+                    modifier = Modifier.weight(1.3f).height(54.dp),
                     shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentCyan,
-                        contentColor = Color(0xFF061B26)
-                    )
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF061B26))
                 ) {
                     Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Enter Room", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
-
                 OutlinedButton(
                     onClick = { launchQrScanner() },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp),
+                    modifier = Modifier.weight(1f).height(54.dp),
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.5.dp, AccentEmerald),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentEmerald)
@@ -1029,22 +1250,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
+    @Composable
+    private fun ConnectingBanner() {
         Surface(
             color = SurfaceDark,
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, BorderSubtle),
+            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.4f)),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text("Zero-Trace Protection Active", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Spacer(modifier = Modifier.height(8.dp))
-                PrivacyFeatureRow("AES-256-GCM encryption + zero server storage")
-                PrivacyFeatureRow("View-once encrypted photos (never saved to gallery)")
-                PrivacyFeatureRow("Disappearing messages + Shake-to-Nuke panic wipe")
-                PrivacyFeatureRow("Background stay-alive + auto-reconnect on 4G/5G")
+            Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = AccentCyan, strokeWidth = 3.dp)
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("Deriving AES-256 key & linking...", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Free servers can take 15–25s if waking from sleep.", color = TextSecondary, fontSize = 12.sp, textAlign = TextAlign.Center)
+                Spacer(modifier = Modifier.height(12.dp))
+                TextButton(onClick = { cancelOnlineConnect() }) { Text("Cancel", color = DangerRed) }
             }
         }
     }
@@ -1077,13 +1300,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             border = BorderStroke(1.dp, BorderSubtle)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "LOCAL GROUP ROOM NAME (FOR HOSTING)",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.2.sp
-                )
+                Text("LOCAL GROUP ROOM NAME (FOR HOSTING)", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.2.sp)
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = offlineRoomNameInput,
@@ -1101,31 +1318,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         Spacer(modifier = Modifier.height(14.dp))
 
         if (!isBusy) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
                     onClick = { startHostingOfflineGroup() },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp),
+                    modifier = Modifier.weight(1f).height(54.dp),
                     shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentEmerald,
-                        contentColor = Color(0xFF041C0F)
-                    )
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color(0xFF041C0F))
                 ) {
                     Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Host Local", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
-
                 OutlinedButton(
                     onClick = { startScanningOfflineGroups() },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp),
+                    modifier = Modifier.weight(1f).height(54.dp),
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.5.dp, AccentCyan),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentCyan)
@@ -1138,9 +1344,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         } else {
             Button(
                 onClick = { stopOfflineDiscoveryOnly() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp),
+                modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = DangerRedBg, contentColor = DangerRed),
                 border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.5f))
@@ -1155,30 +1359,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         when {
             offlineConnectingToName != null -> {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = WarnAmber, strokeWidth = 3.dp)
                     Spacer(modifier = Modifier.height(14.dp))
                     Text("Connecting to $offlineConnectingToName...", color = TextPrimary)
                 }
             }
-
             isOfflineDiscovering -> {
-                Text(
-                    text = "NEARBY ROOMS (${offlineDiscoveredRooms.size})",
-                    color = AccentCyan,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
-                )
+                Text("NEARBY ROOMS (${offlineDiscoveredRooms.size})", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 Spacer(modifier = Modifier.height(10.dp))
                 if (offlineDiscoveredRooms.isEmpty()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         RadarPulse(color = AccentCyan)
                         Spacer(modifier = Modifier.height(12.dp))
                         Text("Scanning nearby phones...", color = TextPrimary, fontSize = 14.sp)
@@ -1186,11 +1377,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         offlineDiscoveredRooms.toList().forEach { (id, name) ->
-                            DiscoveredRoomCard(
-                                endpointId = id,
-                                roomLabel = name,
-                                onClick = { requestJoinOfflineRoom(id, name) }
-                            )
+                            DiscoveredRoomCard(endpointId = id, roomLabel = name, onClick = { requestJoinOfflineRoom(id, name) })
                         }
                     }
                 }
@@ -1198,7 +1385,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
-    // === UNIFIED CHAT SCREEN ===
+    // === UNIFIED CHAT SCREEN (DIRECT | ONLINE ROOM | OFFLINE GROUP) ===
     @Composable
     private fun ChatScreen() {
         var inputText by remember { mutableStateOf("") }
@@ -1207,31 +1394,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
         val listState = rememberLazyListState()
 
-        val isOnline = activeChatMode == TransportMode.ONLINE
+        val isDirect = activeChatMode == TransportMode.DIRECT
+        val isOnlineRelay = activeChatMode != TransportMode.OFFLINE
         val activeTypers = typingPeers.filterValues { it }.keys.toList()
-        val totalOnline = if (isOnline) {
+        val totalOnline = if (isOnlineRelay) {
             onlineTotalCount
         } else {
             if (isOfflineHost) offlineConnectedPeers.size + 1 else offlineMemberLabels.size.coerceAtLeast(2)
         }
-        val canSendNow = if (isOnline) isOnlineConnected else offlineConnectedPeers.isNotEmpty()
+        val canSendNow = if (isOnlineRelay) isOnlineConnected else offlineConnectedPeers.isNotEmpty()
 
-        // 1-second self-destruct ticker that purges expired messages from RAM
         LaunchedEffect(isInChatRoom) {
             while (isInChatRoom) {
                 val now = System.currentTimeMillis()
                 nowMillis = now
-                messages.removeAll { msg ->
-                    msg.expiresAtMillis != null && msg.expiresAtMillis <= now
-                }
+                messages.removeAll { msg -> msg.expiresAtMillis != null && msg.expiresAtMillis <= now }
                 delay(1000)
             }
         }
 
         LaunchedEffect(messages.size) {
-            if (messages.isNotEmpty()) {
-                listState.animateScrollToItem(messages.size - 1)
-            }
+            if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
         }
 
         LaunchedEffect(inputText) {
@@ -1260,15 +1443,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Top Bar
             Surface(color = SurfaceDark, tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val accent = if (isOnline) AccentCyan else AccentEmerald
+                    val accent = when (activeChatMode) {
+                        TransportMode.DIRECT -> AccentViolet
+                        TransportMode.ONLINE -> AccentCyan
+                        TransportMode.OFFLINE -> AccentEmerald
+                    }
+                    val avatarBg = when (activeChatMode) {
+                        TransportMode.DIRECT -> AccentVioletDark
+                        TransportMode.ONLINE -> AccentCyanDark
+                        TransportMode.OFFLINE -> AccentEmeraldDark
+                    }
+
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -1281,7 +1471,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .background(if (isOnline) AccentCyanDark else AccentEmeraldDark)
+                                .background(avatarBg)
                                 .border(1.5.dp, accent, CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
@@ -1297,7 +1487,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
                         Column {
                             Text(
-                                text = if (isOnline) "Room $activeOnlineRoomCode" else activeRoomName,
+                                text = activeRoomName,
                                 color = TextPrimary,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
@@ -1305,31 +1495,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 overflow = TextOverflow.Ellipsis
                             )
                             val subtitleText = when {
-                                isOnline && isOnlineReconnecting -> "Reconnecting..."
+                                isOnlineRelay && isOnlineReconnecting -> "Reconnecting..."
                                 activeTypers.size == 1 -> "${activeTypers.first()} is typing..."
                                 activeTypers.size > 1 -> "${activeTypers.take(2).joinToString(", ")} typing..."
-                                isOnline && totalOnline <= 1 -> "Online • Tap for QR / Invite"
-                                isOnline -> "Online E2EE • $totalOnline in room"
+                                isDirect && totalOnline >= 2 -> "Direct E2EE • Online • Tap to rename"
+                                isDirect -> "Direct E2EE • Standby • Tap to rename"
+                                activeChatMode == TransportMode.ONLINE && totalOnline <= 1 -> "Online • Tap Share for QR"
+                                activeChatMode == TransportMode.ONLINE -> "Online E2EE • $totalOnline in room"
                                 isOfflineHost && offlineConnectedPeers.isEmpty() -> "Local Host • Waiting..."
                                 else -> "Offline • $totalOnline online"
                             }
                             val subtitleColor = when {
                                 isOnlineReconnecting -> WarnAmber
                                 activeTypers.isNotEmpty() -> AccentCyan
-                                (isOnline && totalOnline <= 1) || (!isOnline && isOfflineHost && offlineConnectedPeers.isEmpty()) -> WarnAmber
+                                isDirect && totalOnline >= 2 -> AccentEmerald
+                                (isOnlineRelay && totalOnline <= 1) || (!isOnlineRelay && isOfflineHost && offlineConnectedPeers.isEmpty()) -> WarnAmber
                                 else -> accent
                             }
-                            Text(
-                                text = subtitleText,
-                                color = subtitleColor,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(subtitleText, color = subtitleColor, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
-                    // Disappearing Message Timer Toggle Pill
                     val ttlLabel = if (selectedTtlSeconds == 0) "TTL" else "${selectedTtlSeconds}s"
                     StatusPill(
                         text = ttlLabel,
@@ -1337,36 +1523,48 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         onClick = { cycleDisappearingTimer() }
                     )
 
-                    if (!isOnline && isOfflineHost) {
-                        Spacer(modifier = Modifier.width(4.dp))
-                        StatusPill(
-                            text = if (isOfflineRoomOpen) "OPEN" else "LOCK",
-                            color = if (isOfflineRoomOpen) AccentEmerald else WarnAmber,
-                            onClick = { toggleOfflineRoomOpenState() }
-                        )
-                    } else if (isOnline) {
-                        IconButton(
-                            onClick = { openQrInviteFor(activeOnlineRoomCode, activeOnlinePasskey, activeOnlineWsUrl) },
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Icon(Icons.Default.Share, "Show QR", tint = AccentCyan, modifier = Modifier.size(19.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    when (activeChatMode) {
+                        TransportMode.DIRECT -> {
+                            StatusPill(
+                                text = "PING",
+                                color = AccentViolet,
+                                onClick = { sendWakePingToActiveContact() }
+                            )
+                        }
+                        TransportMode.ONLINE -> {
+                            IconButton(
+                                onClick = { openRoomQrInvite(activeOnlineRoomCode, activeOnlinePasskey, activeOnlineWsUrl) },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Default.Share, "Show QR", tint = AccentCyan, modifier = Modifier.size(19.dp))
+                            }
+                        }
+                        TransportMode.OFFLINE -> {
+                            if (isOfflineHost) {
+                                StatusPill(
+                                    text = if (isOfflineRoomOpen) "OPEN" else "LOCK",
+                                    color = if (isOfflineRoomOpen) AccentEmerald else WarnAmber,
+                                    onClick = { toggleOfflineRoomOpenState() }
+                                )
+                            }
                         }
                     }
 
-                    IconButton(onClick = { showNukeConfirm = true }, modifier = Modifier.size(38.dp)) {
-                        Icon(Icons.Default.Delete, "Wipe Chat", tint = WarnAmber, modifier = Modifier.size(20.dp))
+                    IconButton(onClick = { showNukeConfirm = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.Delete, "Wipe Chat", tint = WarnAmber, modifier = Modifier.size(19.dp))
                     }
 
-                    IconButton(onClick = { leaveActiveChat() }, modifier = Modifier.size(38.dp)) {
-                        Icon(Icons.Default.Close, "Leave", tint = DangerRed, modifier = Modifier.size(20.dp))
+                    IconButton(onClick = { leaveActiveChat() }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.Close, "Leave", tint = DangerRed, modifier = Modifier.size(19.dp))
                     }
                 }
             }
 
             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(BorderSubtle))
 
-            // Offline Host Waiting Overlay
-            if (!isOnline && isOfflineHost && offlineConnectedPeers.isEmpty() && messages.size <= 1) {
+            if (!isOnlineRelay && isOfflineHost && offlineConnectedPeers.isEmpty() && messages.size <= 1) {
                 Column(
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1381,12 +1579,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         fontSize = 17.sp
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Ask nearby phones to tap Offline Local → Join Local.",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center
-                    )
+                    Text("Ask nearby phones to tap Offline → Join Local.", color = TextSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
                 }
             } else {
                 LazyColumn(
@@ -1399,25 +1592,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         if (msg.isSystem) {
                             SystemBanner(msg.text)
                         } else {
-                            ChatBubble(
-                                msg = msg,
-                                nowMillis = nowMillis,
-                                onOpenPhoto = { openViewOncePhoto(msg) }
-                            )
+                            ChatBubble(msg = msg, nowMillis = nowMillis, onOpenPhoto = { openViewOncePhoto(msg) })
                         }
                     }
                 }
             }
 
-            // Message + View-Once Photo Input Bar
             Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // View-Once Photo Picker Button
                     Box(
                         modifier = Modifier
                             .size(44.dp)
@@ -1435,8 +1620,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AccentCyan, strokeWidth = 2.dp)
                         } else {
                             Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Send View-Once Photo",
+                                Icons.Default.Add,
+                                "Send View-Once Photo",
                                 tint = if (canSendNow) AccentCyan else TextSecondary.copy(alpha = 0.4f),
                                 modifier = Modifier.size(22.dp)
                             )
@@ -1454,7 +1639,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         placeholder = {
                             Text(
                                 text = when {
-                                    !canSendNow -> "Waiting for connection..."
+                                    !canSendNow -> "Connecting..."
                                     selectedTtlSeconds > 0 -> "Self-destructs in ${selectedTtlSeconds}s..."
                                     else -> "Encrypted message..."
                                 },
@@ -1463,10 +1648,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             )
                         },
                         shape = RoundedCornerShape(24.dp),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Text,
-                            imeAction = ImeAction.Send
-                        ),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
                             onSend = {
                                 if (canSendNow && inputText.isNotBlank()) {
@@ -1481,7 +1663,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     Spacer(modifier = Modifier.width(8.dp))
 
                     val sendEnabled = canSendNow && inputText.isNotBlank()
-                    val btnColor = if (isOnline) AccentCyan else AccentEmerald
+                    val btnColor = when (activeChatMode) {
+                        TransportMode.DIRECT -> AccentViolet
+                        TransportMode.ONLINE -> AccentCyan
+                        TransportMode.OFFLINE -> AccentEmerald
+                    }
                     Box(
                         modifier = Modifier
                             .size(46.dp)
@@ -1494,8 +1680,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Send",
+                            Icons.AutoMirrored.Filled.Send,
+                            "Send",
                             tint = if (sendEnabled) BgDark else TextSecondary,
                             modifier = Modifier.size(20.dp)
                         )
@@ -1505,7 +1691,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
 
         if (showMembersDialog) {
-            RoomInfoAndMembersDialog(isOnline = isOnline, onDismiss = { showMembersDialog = false })
+            RoomInfoAndMembersDialog(onDismiss = { showMembersDialog = false })
         }
 
         if (showNukeConfirm) {
@@ -1515,7 +1701,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 titleContentColor = TextPrimary,
                 textContentColor = TextSecondary,
                 title = { Text("Wipe Chat History?", fontWeight = FontWeight.Bold) },
-                text = { Text("Immediately erases all messages & photos from RAM on every phone in this room.") },
+                text = { Text("Immediately erases all messages & photos from RAM on every phone in this chat.") },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -1535,18 +1721,115 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     // === DIALOGS & REUSABLE UI ===
 
     @Composable
-    private fun QrInviteDialog(payload: String, onDismiss: () -> Unit) {
-        val qrBitmap = remember(payload) { SecrexCrypto.generateQrBitmap(payload, 620) }
+    private fun RenameContactDialog(contact: DirectContact, onDismiss: () -> Unit) {
+        var nameDraft by remember(contact.channelId) {
+            mutableStateOf(if (contact.name == "Pending Contact") "" else contact.name)
+        }
+        var errorMessage by remember(contact.channelId) { mutableStateOf<String?>(null) }
+
+        val submitRename = {
+            val (updatedList, err) = DirectVault.renameContact(this, contact.channelId, nameDraft)
+            if (err != null) {
+                errorMessage = err
+            } else if (updatedList != null) {
+                val oldName = contact.name
+                val updatedContact = updatedList.firstOrNull { it.channelId == contact.channelId }
+                val newName = updatedContact?.name ?: nameDraft.trim()
+                directContacts.clear()
+                directContacts.addAll(updatedList)
+
+                if (activeDirectContact?.channelId == contact.channelId && updatedContact != null) {
+                    activeDirectContact = updatedContact
+                    activeRoomName = newName
+                    // Refresh displayed sender labels on current session bubbles too
+                    for (i in messages.indices) {
+                        val m = messages[i]
+                        if (!m.isMe && !m.isSystem && m.sender == oldName) {
+                            messages[i] = m.copy(sender = newName)
+                        }
+                    }
+                    if (onlineKnownMembers.isNotEmpty()) {
+                        onlineKnownMembers.clear()
+                        onlineKnownMembers.add(newName)
+                    }
+                }
+                showStatus("Saved fixed unique name: $newName")
+                onDismiss()
+            }
+        }
+
         AlertDialog(
             onDismissRequest = onDismiss,
             containerColor = SurfaceDark,
             titleContentColor = TextPrimary,
-            title = { Text("Scan to Join Instantly", fontWeight = FontWeight.Bold) },
+            textContentColor = TextSecondary,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Edit, null, tint = AccentViolet, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Set Unique Contact Name", fontWeight = FontWeight.Bold)
+                }
+            },
             text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "This name stays fixed on your phone and will never change when they reconnect.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = nameDraft,
+                        onValueChange = {
+                            if (it.length <= 24) {
+                                nameDraft = it
+                                errorMessage = null
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        isError = errorMessage != null,
+                        placeholder = { Text("Enter unique name...", color = TextSecondary) },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submitRename() }),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = stealthFieldColors()
+                    )
+                    if (errorMessage != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(errorMessage ?: "", color = DangerRed, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { submitRename() },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = BgDark)
+                ) { Text("Save Name", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    @Composable
+    private fun QrDialog(
+        title: String,
+        subtitle: String,
+        payload: String,
+        showSaveAndWait: Boolean,
+        onSaveAndWait: () -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        val qrBitmap = remember(payload) { SecrexCrypto.generateQrBitmap(payload, 640) }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = SurfaceDark,
+            titleContentColor = TextPrimary,
+            title = { Text(title, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     if (qrBitmap != null) {
                         Box(
                             modifier = Modifier
@@ -1556,22 +1839,37 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         ) {
                             Image(
                                 bitmap = qrBitmap.asImageBitmap(),
-                                contentDescription = "Secrex Room QR",
-                                modifier = Modifier.size(220.dp)
+                                contentDescription = "Secrex QR",
+                                modifier = Modifier.size(230.dp)
                             )
                         }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "On the other phone, tap 'Scan QR' in Online E2EE mode.\nIncludes Room Code, Passkey & Server URL.",
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center
-                    )
+                    Text(subtitle, color = TextSecondary, fontSize = 12.sp, textAlign = TextAlign.Center)
+                    if (showSaveAndWait) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), color = AccentViolet, strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Listening for peer scan...", color = AccentViolet, fontSize = 12.sp)
+                        }
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = onDismiss) { Text("Done", color = AccentCyan) }
+                if (showSaveAndWait) {
+                    Button(
+                        onClick = onSaveAndWait,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = BgDark)
+                    ) { Text("Save & Wait", fontWeight = FontWeight.Bold) }
+                } else {
+                    TextButton(onClick = onDismiss) { Text("Done", color = AccentCyan) }
+                }
+            },
+            dismissButton = {
+                if (showSaveAndWait) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+                }
             }
         )
     }
@@ -1594,99 +1892,128 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     bitmap = bitmap.asImageBitmap(),
                     contentDescription = "View-Once Photo",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
+                    modifier = Modifier.fillMaxSize().padding(16.dp)
                 )
-
                 Row(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(16.dp),
+                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatusPill(text = "VIEW ONCE • TAP TO SHRED", color = WarnAmber)
-                    IconButton(onClick = onCloseAndShred) {
-                        Icon(Icons.Default.Close, "Close & Shred", tint = Color.White)
-                    }
+                    IconButton(onClick = onCloseAndShred) { Icon(Icons.Default.Close, "Close", tint = Color.White) }
                 }
             }
         }
     }
 
     @Composable
-    private fun RoomInfoAndMembersDialog(isOnline: Boolean, onDismiss: () -> Unit) {
+    private fun RoomInfoAndMembersDialog(onDismiss: () -> Unit) {
         AlertDialog(
             onDismissRequest = onDismiss,
             containerColor = SurfaceDark,
             titleContentColor = TextPrimary,
             textContentColor = TextSecondary,
             title = {
-                Text(if (isOnline) "Online E2EE Room" else "Local Room Members", fontWeight = FontWeight.Bold)
+                Text(
+                    text = when (activeChatMode) {
+                        TransportMode.DIRECT -> activeDirectContact?.name ?: "Direct Encrypted Link"
+                        TransportMode.ONLINE -> "Online E2EE Room"
+                        TransportMode.OFFLINE -> "Local Room Members"
+                    },
+                    fontWeight = FontWeight.Bold
+                )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isOnline) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(BgDark)
-                                .border(1.dp, AccentCyan.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
-                                .padding(12.dp)
-                        ) {
-                            Column {
-                                Text("ROOM CODE: $activeOnlineRoomCode", color = AccentCyan, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text("PASSKEY: $activeOnlinePasskey", color = AccentEmerald, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    when (activeChatMode) {
+                        TransportMode.DIRECT -> {
+                            val c = activeDirectContact
+                            OutlinedButton(
+                                onClick = {
+                                    onDismiss()
+                                    if (c != null) contactBeingRenamed = c
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, AccentCyan),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentCyan)
+                            ) {
+                                Icon(Icons.Default.Edit, null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Set Unique Name", fontWeight = FontWeight.Bold)
                             }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = if (c?.peerFcmToken?.isNotBlank() == true) {
+                                    "Wake-Up Push is active. Tap PING anytime to alert ${c.name} even if Secrex is closed."
+                                } else {
+                                    "Once ${c?.name ?: "your peer"} opens this chat, wake-up push tokens sync automatically."
+                                },
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
                             Button(
                                 onClick = {
                                     onDismiss()
-                                    openQrInviteFor(activeOnlineRoomCode, activeOnlinePasskey, activeOnlineWsUrl)
+                                    sendWakePingToActiveContact()
                                 },
-                                modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = BgDark)
-                            ) { Text("Show QR", fontWeight = FontWeight.Bold) }
-                            Button(
-                                onClick = { copyOnlineInvite(activeOnlineRoomCode, activeOnlinePasskey) },
-                                modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark)
-                            ) { Text("Copy", fontWeight = FontWeight.Bold) }
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = BgDark)
+                            ) { Text("Send Wake-Up Ping Now", fontWeight = FontWeight.Bold) }
+                            Text("Devices currently online: $onlineTotalCount", color = TextSecondary, fontSize = 12.sp)
+                            MemberRow(name = "$myUsername (You)", accent = AccentViolet, onKick = null)
+                            if (c != null) {
+                                MemberRow(name = c.name, accent = senderColorFor(c.name), onKick = null)
+                            }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("Devices in room: $onlineTotalCount", color = TextSecondary, fontSize = 12.sp)
-                        MemberRow(name = "$myUsername (You)", accent = AccentCyan, onKick = null)
-                        onlineKnownMembers.forEach { alias ->
-                            MemberRow(name = alias, accent = senderColorFor(alias), onKick = null)
+                        TransportMode.ONLINE -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(BgDark)
+                                    .border(1.dp, AccentCyan.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                    .padding(12.dp)
+                            ) {
+                                Column {
+                                    Text("ROOM CODE: $activeOnlineRoomCode", color = AccentCyan, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text("PASSKEY: $activeOnlinePasskey", color = AccentEmerald, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        onDismiss()
+                                        openRoomQrInvite(activeOnlineRoomCode, activeOnlinePasskey, activeOnlineWsUrl)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = BgDark)
+                                ) { Text("Show QR", fontWeight = FontWeight.Bold) }
+                                Button(
+                                    onClick = { copyOnlineInvite(activeOnlineRoomCode, activeOnlinePasskey) },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark)
+                                ) { Text("Copy", fontWeight = FontWeight.Bold) }
+                            }
+                            Text("Devices in room: $onlineTotalCount", color = TextSecondary, fontSize = 12.sp)
+                            MemberRow(name = "$myUsername (You)", accent = AccentCyan, onKick = null)
+                            onlineKnownMembers.forEach { alias -> MemberRow(name = alias, accent = senderColorFor(alias), onKick = null) }
                         }
-                    } else if (isOfflineHost) {
-                        MemberRow(name = "$myUsername (Host • You)", accent = AccentEmerald, onKick = null)
-                        offlineConnectedPeers.toList().forEach { (id, peerName) ->
-                            MemberRow(
-                                name = peerName,
-                                accent = senderColorFor(peerName),
-                                onKick = { kickOfflineMember(id, peerName) }
-                            )
-                        }
-                    } else {
-                        offlineMemberLabels.forEach { label ->
-                            MemberRow(
-                                name = label,
-                                accent = if (label.contains("(Host)")) AccentEmerald else senderColorFor(label),
-                                onKick = null
-                            )
+                        TransportMode.OFFLINE -> {
+                            if (isOfflineHost) {
+                                MemberRow(name = "$myUsername (Host • You)", accent = AccentEmerald, onKick = null)
+                                offlineConnectedPeers.toList().forEach { (id, peerName) ->
+                                    MemberRow(name = peerName, accent = senderColorFor(peerName), onKick = { kickOfflineMember(id, peerName) })
+                                }
+                            } else {
+                                offlineMemberLabels.forEach { label ->
+                                    MemberRow(name = label, accent = if (label.contains("(Host)")) AccentEmerald else senderColorFor(label), onKick = null)
+                                }
+                            }
                         }
                     }
                 }
             },
-            confirmButton = {
-                TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) }
-            }
+            confirmButton = { TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) } }
         )
     }
 
@@ -1707,15 +2034,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     .widthIn(max = 290.dp)
                     .clip(bubbleShape)
                     .background(bubbleColor)
-                    .border(
-                        1.dp,
-                        if (msg.isMe) AccentEmerald.copy(alpha = 0.25f) else BorderSubtle,
-                        bubbleShape
-                    )
+                    .border(1.dp, if (msg.isMe) AccentEmerald.copy(alpha = 0.25f) else BorderSubtle, bubbleShape)
                     .let {
-                        if (msg.isPhotoCard && !msg.photoOpened && msg.photoBase64 != null) {
-                            it.clickable(onClick = onOpenPhoto)
-                        } else it
+                        if (msg.isPhotoCard && !msg.photoOpened && msg.photoBase64 != null) it.clickable(onClick = onOpenPhoto) else it
                     }
                     .padding(horizontal = 14.dp, vertical = 9.dp)
             ) {
@@ -1724,47 +2045,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         Text(msg.sender, color = senderColorFor(msg.sender), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         Spacer(modifier = Modifier.height(2.dp))
                     }
-
                     if (msg.isPhotoCard) {
                         val isUnopened = !msg.photoOpened && msg.photoBase64 != null
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Lock,
-                                contentDescription = null,
-                                tint = if (isUnopened) WarnAmber else TextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            Icon(Icons.Default.Lock, null, tint = if (isUnopened) WarnAmber else TextSecondary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = msg.text,
-                                color = if (isUnopened) WarnAmber else TextSecondary,
-                                fontSize = 14.sp,
-                                fontWeight = if (isUnopened) FontWeight.Bold else FontWeight.Normal
-                            )
+                            Text(msg.text, color = if (isUnopened) WarnAmber else TextSecondary, fontSize = 14.sp, fontWeight = if (isUnopened) FontWeight.Bold else FontWeight.Normal)
                         }
                     } else {
                         Text(msg.text, color = TextPrimary, fontSize = 15.sp, lineHeight = 20.sp)
                     }
-
                     Spacer(modifier = Modifier.height(3.dp))
-                    Row(
-                        modifier = Modifier.align(Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (remainingSec != null) {
-                            Text(
-                                text = "${remainingSec}s",
-                                color = WarnAmber,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Text(
-                            text = msg.timestamp,
-                            color = TextSecondary.copy(alpha = 0.8f),
-                            fontSize = 10.sp
-                        )
+                    Row(modifier = Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (remainingSec != null) Text("${remainingSec}s", color = WarnAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text(msg.timestamp, color = TextSecondary.copy(alpha = 0.8f), fontSize = 10.sp)
                     }
                 }
             }
@@ -1784,46 +2078,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             modifier = modifier
                 .clip(RoundedCornerShape(10.dp))
                 .background(if (selected) accent.copy(alpha = 0.18f) else Color.Transparent)
-                .border(
-                    width = if (selected) 1.dp else 0.dp,
-                    color = if (selected) accent.copy(alpha = 0.5f) else Color.Transparent,
-                    shape = RoundedCornerShape(10.dp)
-                )
+                .border(if (selected) 1.dp else 0.dp, if (selected) accent.copy(alpha = 0.5f) else Color.Transparent, RoundedCornerShape(10.dp))
                 .clickable(enabled = enabled, onClick = onClick)
                 .padding(vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = title,
-                color = if (selected) accent else TextSecondary,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                fontSize = 13.sp
-            )
+            Text(title, color = if (selected) accent else TextSecondary, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, fontSize = 13.sp)
         }
     }
 
     @Composable
     private fun MemberRow(name: String, accent: Color, onKick: (() -> Unit)?) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(BgDark)
-                .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(BgDark).border(1.dp, BorderSubtle, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(accent))
             Spacer(modifier = Modifier.width(10.dp))
             Text(name, color = TextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (onKick != null) {
-                Text(
-                    text = "Remove",
-                    color = DangerRed,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onKick).padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                Text("Remove", color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onKick).padding(horizontal = 8.dp, vertical = 4.dp))
             }
         }
     }
@@ -1846,8 +2120,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             text = {
                 Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = if (isOfflineHost) "${pending.endpointName} wants to join '$activeRoomName'."
-                        else "Confirm you are joining '${pending.endpointName}'.",
+                        text = if (isOfflineHost) "${pending.endpointName} wants to join '$activeRoomName'." else "Confirm you are joining '${pending.endpointName}'.",
                         color = TextSecondary,
                         textAlign = TextAlign.Center,
                         fontSize = 14.sp
@@ -1858,12 +2131,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     }
                     Spacer(modifier = Modifier.height(14.dp))
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(BgDark)
-                            .border(1.dp, AccentEmerald.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                            .padding(vertical = 14.dp),
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(BgDark).border(1.dp, AccentEmerald.copy(alpha = 0.5f), RoundedCornerShape(12.dp)).padding(vertical = 14.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(spacedPin, color = AccentEmerald, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
@@ -1903,17 +2171,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 Box(
                     modifier = Modifier.size(42.dp).clip(CircleShape).background(SurfaceElevated).border(1.dp, AccentCyan.copy(alpha = 0.5f), CircleShape),
                     contentAlignment = Alignment.Center
-                ) {
-                    Text(roomLabel.take(1).uppercase(), color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                }
+                ) { Text(roomLabel.take(1).uppercase(), color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 16.sp) }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(roomLabel, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     Text("Room ID: $endpointId", color = TextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 }
-                Box(
-                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(AccentCyan.copy(alpha = 0.15f)).padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
+                Box(modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(AccentCyan.copy(alpha = 0.15f)).padding(horizontal = 12.dp, vertical = 6.dp)) {
                     Text("Join", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
@@ -1923,13 +2187,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     @Composable
     private fun SystemBanner(text: String) {
         Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(SurfaceElevated)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(20.dp))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-            ) {
+            Box(modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(SurfaceElevated).border(1.dp, BorderSubtle, RoundedCornerShape(20.dp)).padding(horizontal = 14.dp, vertical = 6.dp)) {
                 Text(text, color = TextSecondary, fontSize = 12.sp, textAlign = TextAlign.Center)
             }
         }
@@ -1953,12 +2211,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     @Composable
     private fun WarningCard(title: String, body: String, actionLabel: String, onAction: () -> Unit) {
-        Surface(
-            color = WarnAmberBg,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Surface(color = WarnAmberBg, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Warning, null, tint = WarnAmber, modifier = Modifier.size(18.dp))
@@ -1968,24 +2221,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(body, color = TextPrimary, fontSize = 13.sp)
                 Spacer(modifier = Modifier.height(10.dp))
-                Button(
-                    onClick = onAction,
-                    colors = ButtonDefaults.buttonColors(containerColor = WarnAmber, contentColor = BgDark),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                ) { Text(actionLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+                Button(onClick = onAction, colors = ButtonDefaults.buttonColors(containerColor = WarnAmber, contentColor = BgDark), shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
+                    Text(actionLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
             }
         }
     }
 
     @Composable
     private fun RadioHealthCard() {
-        Surface(
-            color = WarnAmberBg,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Surface(color = WarnAmberBg, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.4f)), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Warning, null, tint = WarnAmber, modifier = Modifier.size(18.dp))
@@ -2006,9 +2251,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     @Composable
     private fun RadioFixChip(label: String, onClick: () -> Unit) {
-        Box(
-            modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(WarnAmber).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp)
-        ) {
+        Box(modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(WarnAmber).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp)) {
             Text("Enable $label", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
         }
     }
@@ -2025,18 +2268,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     @Composable
     private fun RadarPulse(color: Color) {
         val infiniteTransition = rememberInfiniteTransition(label = "radar")
-        val pulse1 by infiniteTransition.animateFloat(
-            initialValue = 0.2f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart),
-            label = "p1"
-        )
-        val pulse2 by infiniteTransition.animateFloat(
-            initialValue = 0.2f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart, StartOffset(900)),
-            label = "p2"
-        )
+        val pulse1 by infiniteTransition.animateFloat(0.2f, 1f, infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart), label = "p1")
+        val pulse2 by infiniteTransition.animateFloat(0.2f, 1f, infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart, StartOffset(900)), label = "p2")
         Box(modifier = Modifier.size(120.dp), contentAlignment = Alignment.Center) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val maxR = size.minDimension / 2f
@@ -2063,13 +2296,132 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     )
 
     // =========================================================================
-    // QR CODE GENERATE & SCAN
+    // DIRECT CONTACT PAIRING (1-STEP MUTUAL QR HANDSHAKE)
     // =========================================================================
 
-    private fun openQrInviteFor(roomCode: String, passkey: String, serverUrl: String) {
+    private fun startDirectContactPairing() {
+        val wsUrl = normalizeWsUrl(relayUrlInput)
+        if (wsUrl == null) {
+            showStatus("Enter your Relay Server URL first.")
+            return
+        }
+        val alias = cleanAlias()
+        val channelId = SecrexCrypto.randomToken(16)
+        val pairSecret = SecrexCrypto.randomToken(24)
+
+        val finishShowingQr: (String) -> Unit = { token ->
+            val payload = "SECREX_PAIR|$channelId|$pairSecret|$wsUrl|$alias|$token"
+            pendingPairContact = DirectContact(
+                channelId = channelId,
+                name = "Pending Contact",
+                pairSecret = pairSecret,
+                serverUrl = wsUrl,
+                peerFcmToken = "",
+                isNameFixed = false
+            )
+            qrDialogTitle = "Pair New Direct Contact"
+            qrDialogSubtitle = "Have the other phone tap 'Scan QR' in the Direct tab.\nBoth phones pair automatically once scanned."
+            isPairingQrActive = true
+            qrDialogPayload = payload
+            startPairingListenerSocket(channelId, pairSecret, wsUrl)
+        }
+
+        if (myFcmToken.isNotBlank()) {
+            finishShowingQr(myFcmToken)
+        } else {
+            try {
+                FirebaseMessaging.getInstance().token
+                    .addOnSuccessListener { token ->
+                        myFcmToken = token ?: ""
+                        finishShowingQr(myFcmToken)
+                    }
+                    .addOnFailureListener {
+                        finishShowingQr("")
+                    }
+            } catch (_: Exception) {
+                finishShowingQr("")
+            }
+        }
+    }
+
+    private fun startPairingListenerSocket(channelId: String, pairSecret: String, wsUrl: String) {
+        closePairingListener()
+        Thread {
+            val pairKey = SecrexCrypto.deriveRoomKey(channelId, pairSecret)
+            val hash = DirectVault.channelHashFor(channelId)
+            val req = try {
+                Request.Builder().url(wsUrl).build()
+            } catch (_: Exception) {
+                return@Thread
+            }
+            pairingListenerSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(JSONObject().put("t", "JOIN").put("r", hash).toString())
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val json = try { JSONObject(text) } catch (_: Exception) { return }
+                    if (json.optString("t") != "RELAY") return
+                    val plain = SecrexCrypto.decryptOrNull(json.optString("d", ""), pairKey) ?: return
+                    val parts = plain.split("|", limit = 4)
+                    if (parts.firstOrNull() == FRAME_PAIR_ACK || parts.firstOrNull() == FRAME_HELLO) {
+                        val peerAlias = parts.getOrElse(1) { "Contact" }
+                        val peerToken = parts.getOrElse(2) { "" }
+                        val saved = DirectContact(
+                            channelId = channelId,
+                            name = peerAlias,
+                            pairSecret = pairSecret,
+                            serverUrl = wsUrl,
+                            peerFcmToken = peerToken,
+                            isNameFixed = true
+                        )
+                        runOnUiThread {
+                            val updatedList = DirectVault.saveOrUpdateContact(this@MainActivity, saved)
+                            directContacts.clear()
+                            directContacts.addAll(updatedList)
+                            val persisted = updatedList.firstOrNull { it.channelId == channelId } ?: saved
+                            closePairingListener()
+                            qrDialogPayload = null
+                            isPairingQrActive = false
+                            pendingPairContact = null
+                            showStatus("Paired with ${persisted.name}!")
+                            openDirectContactChat(contact = persisted, autoPingPeer = false, sendPairAck = false)
+                        }
+                    }
+                }
+            })
+        }.start()
+    }
+
+    private fun savePendingPairAndClose() {
+        pendingPairContact?.let { pending ->
+            directContacts.clear()
+            directContacts.addAll(DirectVault.saveOrUpdateContact(this, pending))
+            showStatus("Saved slot. Tap the pencil icon anytime to give it a unique name.")
+        }
+        dismissQrDialog()
+    }
+
+    private fun closePairingListener() {
+        val sock = pairingListenerSocket
+        pairingListenerSocket = null
+        try {
+            sock?.close(1000, "Done pairing")
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dismissQrDialog() {
+        closePairingListener()
+        qrDialogPayload = null
+        isPairingQrActive = false
+        pendingPairContact = null
+    }
+
+    private fun openRoomQrInvite(roomCode: String, passkey: String, serverUrl: String) {
         val normalized = normalizeWsUrl(serverUrl)
         if (normalized == null) {
-            showStatus("Enter your Relay Server URL first before generating a QR code.")
+            showStatus("Enter your Relay Server URL first.")
             return
         }
         val code = roomCode.trim().uppercase(Locale.US)
@@ -2078,6 +2430,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             showStatus("Room Code & Passkey must be at least 4 characters.")
             return
         }
+        isPairingQrActive = false
+        qrDialogTitle = "Scan to Join Room"
+        qrDialogSubtitle = "On the other phone, tap 'Scan QR' to join this temporary room."
         qrDialogPayload = "SECREX|$code|$key|$normalized"
     }
 
@@ -2090,20 +2445,78 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .startScan()
             .addOnSuccessListener { barcode ->
                 val raw = barcode.rawValue ?: return@addOnSuccessListener
-                val parts = raw.split("|", limit = 4)
-                if (parts.size == 4 && parts[0] == "SECREX") {
-                    onlineRoomCodeInput = parts[1].uppercase(Locale.US)
-                    onlinePasskeyInput = parts[2]
-                    relayUrlInput = parts[3]
-                    showStatus("QR scanned! Entering encrypted room...")
-                    connectOnlineRoom(isReconnect = false)
-                } else {
-                    showStatus("Not a valid Secrex Room QR code.")
+                val parts = raw.split("|")
+                when {
+                    parts.size >= 6 && parts[0] == "SECREX_PAIR" -> {
+                        val scanned = DirectContact(
+                            channelId = parts[1],
+                            pairSecret = parts[2],
+                            serverUrl = parts[3],
+                            name = parts[4].ifBlank { "Contact" },
+                            peerFcmToken = parts[5],
+                            isNameFixed = true
+                        )
+                        val updatedList = DirectVault.saveOrUpdateContact(this, scanned)
+                        directContacts.clear()
+                        directContacts.addAll(updatedList)
+                        val persisted = updatedList.firstOrNull { it.channelId == scanned.channelId } ?: scanned
+                        relayUrlInput = persisted.serverUrl
+                        selectedMode = TransportMode.DIRECT
+                        showStatus("Paired with ${persisted.name}! Tap header to set a unique name.")
+                        openDirectContactChat(contact = persisted, autoPingPeer = false, sendPairAck = true)
+                    }
+                    parts.size == 4 && parts[0] == "SECREX" -> {
+                        onlineRoomCodeInput = parts[1].uppercase(Locale.US)
+                        onlinePasskeyInput = parts[2]
+                        relayUrlInput = parts[3]
+                        selectedMode = TransportMode.ONLINE
+                        showStatus("Room QR scanned! Connecting...")
+                        connectTemporaryOnlineRoom()
+                    }
+                    else -> showStatus("Unrecognized Secrex QR code.")
                 }
             }
             .addOnFailureListener { err ->
-                showStatus("QR scanner unavailable: ${err.localizedMessage ?: "Enter details manually"}")
+                showStatus("QR scanner unavailable: ${err.localizedMessage ?: "Retry"}")
             }
+    }
+
+    // =========================================================================
+    // DIRECT CHAT + WAKE-UP PING ENGINE
+    // =========================================================================
+
+    private fun openDirectContactChat(contact: DirectContact, autoPingPeer: Boolean, sendPairAck: Boolean) {
+        activeDirectContact = contact
+        autoPingOnDirectOpen = autoPingPeer
+        pendingPairAckToSend = sendPairAck
+        connectRelaySession(
+            mode = TransportMode.DIRECT,
+            wsUrl = contact.serverUrl,
+            roomCodeOrChannelId = contact.channelId,
+            passkeyOrSecret = contact.pairSecret,
+            roomHash = contact.channelHash,
+            displayTitle = contact.name,
+            isReconnect = false
+        )
+    }
+
+    private fun sendWakePingToActiveContact() {
+        val contact = activeDirectContact ?: return
+        if (contact.peerFcmToken.isBlank()) {
+            showStatus("${contact.name} hasn't synced push token yet. Ask them to open this chat once.")
+            return
+        }
+        val socket = activeOnlineSocket
+        if (socket == null || !isOnlineConnected) {
+            showStatus("Wait until connected to relay before pinging.")
+            return
+        }
+        val wakeJson = JSONObject()
+            .put("t", "WAKE")
+            .put("token", contact.peerFcmToken)
+            .put("ch", contact.channelHash)
+            .toString()
+        socket.send(wakeJson)
     }
 
     // =========================================================================
@@ -2122,10 +2535,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     return@runOnUiThread
                 }
                 val frame = "$FRAME_PHOTO|$myUsername|$ttl|$encoded"
-                if (activeChatMode == TransportMode.ONLINE) {
-                    sendOnlineEncryptedFrame(frame)
-                } else {
+                if (activeChatMode == TransportMode.OFFLINE) {
                     sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+                } else {
+                    sendOnlineEncryptedFrame(frame)
                 }
                 val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
                 messages.add(
@@ -2135,7 +2548,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         isMe = true,
                         expiresAtMillis = expiresAt,
                         isPhotoCard = true,
-                        photoOpened = true // Sender doesn't retain image bytes in RAM
+                        photoOpened = true
                     )
                 )
             }
@@ -2144,10 +2557,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun compressImageUriToRamBase64(uri: Uri): String? {
         return try {
-            val original = contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream)
-            } ?: return null
-
+            val original = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
             val maxDim = 480
             val ratio = minOf(maxDim.toFloat() / original.width, maxDim.toFloat() / original.height, 1f)
             val targetW = max(1, (original.width * ratio).toInt())
@@ -2193,21 +2603,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val targetId = viewingPhotoMessageId
         viewingPhotoMessageId = null
         viewingPhotoBitmap = null
-
         if (targetId != null) {
             val idx = messages.indexOfFirst { it.id == targetId }
             if (idx >= 0) {
-                messages[idx] = messages[idx].copy(
-                    photoBase64 = null,
-                    photoOpened = true,
-                    text = "Photo viewed & shredded"
-                )
+                messages[idx] = messages[idx].copy(photoBase64 = null, photoOpened = true, text = "Photo viewed & shredded")
             }
         }
     }
 
     // =========================================================================
-    // ONLINE E2EE RELAY ENGINE + AUTO-RECONNECT + SILENT WAKE-UP
+    // ONLINE & DIRECT WEBSOCKET RELAY ENGINE
     // =========================================================================
 
     private fun normalizeWsUrl(raw: String): String? {
@@ -2230,46 +2635,65 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             else -> return
         }
         try {
-            val req = Request.Builder().url(httpUrl).build()
-            httpClient.newCall(req).enqueue(object : Callback {
+            httpClient.newCall(Request.Builder().url(httpUrl).build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {}
-                override fun onResponse(call: Call, response: Response) {
-                    response.close()
-                }
+                override fun onResponse(call: Call, response: Response) { response.close() }
             })
         } catch (_: Exception) {
         }
     }
 
-    private fun connectOnlineRoom(isReconnect: Boolean) {
-        val wsUrl = if (isReconnect) activeOnlineWsUrl else normalizeWsUrl(relayUrlInput)
-        if (wsUrl.isNullOrBlank()) {
+    private fun connectTemporaryOnlineRoom() {
+        val wsUrl = normalizeWsUrl(relayUrlInput)
+        if (wsUrl == null) {
             showStatus("Paste your deployed Relay Server URL first.")
             return
         }
-        val roomCode = if (isReconnect) activeOnlineRoomCode else onlineRoomCodeInput.trim().uppercase(Locale.US)
-        val passkey = if (isReconnect) activeOnlinePasskey else onlinePasskeyInput.trim()
+        val roomCode = onlineRoomCodeInput.trim().uppercase(Locale.US)
+        val passkey = onlinePasskeyInput.trim()
         if (roomCode.length < 4 || passkey.length < 4) {
             showStatus("Room Code and Passkey must be at least 4 characters.")
             return
         }
+        activeDirectContact = null
+        autoPingOnDirectOpen = false
+        pendingPairAckToSend = false
+        connectRelaySession(
+            mode = TransportMode.ONLINE,
+            wsUrl = wsUrl,
+            roomCodeOrChannelId = roomCode,
+            passkeyOrSecret = passkey,
+            roomHash = SecrexCrypto.sha256Hex("secrex-room:$roomCode"),
+            displayTitle = "Room $roomCode",
+            isReconnect = false
+        )
+    }
 
+    private fun connectRelaySession(
+        mode: TransportMode,
+        wsUrl: String,
+        roomCodeOrChannelId: String,
+        passkeyOrSecret: String,
+        roomHash: String,
+        displayTitle: String,
+        isReconnect: Boolean
+    ) {
         val alias = cleanAlias()
         onlineManualLeave = false
         if (!isReconnect) {
             isOnlineConnecting = true
             reconnectAttempts = 0
-            activeOnlineRoomCode = roomCode
-            activeOnlinePasskey = passkey
+            activeOnlineRoomCode = roomCodeOrChannelId
+            activeOnlinePasskey = passkeyOrSecret
             activeOnlineWsUrl = wsUrl
+            activeRoomHash = roomHash
             requestNotificationPermissionIfNeeded()
         } else {
             isOnlineReconnecting = true
         }
 
         Thread {
-            val aesKey = activeAesKey ?: SecrexCrypto.deriveRoomKey(roomCode, passkey)
-            val roomHash = SecrexCrypto.sha256Hex("secrex-room:$roomCode")
+            val aesKey = activeAesKey ?: SecrexCrypto.deriveRoomKey(roomCodeOrChannelId, passkeyOrSecret)
             activeAesKey = aesKey
 
             val request = try {
@@ -2287,16 +2711,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     webSocket.send(JSONObject().put("t", "JOIN").put("r", roomHash).toString())
 
-                    val helloEncrypted = SecrexCrypto.encrypt("$FRAME_HELLO|$alias", aesKey)
-                    webSocket.send(JSONObject().put("t", "RELAY").put("d", helloEncrypted).toString())
+                    val initialFrame = if (mode == TransportMode.DIRECT && pendingPairAckToSend) {
+                        pendingPairAckToSend = false
+                        "$FRAME_PAIR_ACK|$alias|$myFcmToken"
+                    } else {
+                        "$FRAME_HELLO|$alias|$myFcmToken"
+                    }
+                    val encrypted = SecrexCrypto.encrypt(initialFrame, aesKey)
+                    webSocket.send(JSONObject().put("t", "RELAY").put("d", encrypted).toString())
 
                     runOnUiThread {
                         isOnlineConnecting = false
                         isOnlineReconnecting = false
                         isOnlineConnected = true
                         reconnectAttempts = 0
-                        activeChatMode = TransportMode.ONLINE
-                        activeRoomName = "Room $roomCode"
+                        activeChatMode = mode
+                        activeRoomName = if (mode == TransportMode.DIRECT) activeDirectContact?.name ?: displayTitle else displayTitle
                         SecrexKeepAliveService.start(this@MainActivity)
 
                         if (!isReconnect) {
@@ -2307,26 +2737,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             messages.add(
                                 ChatMessage(
                                     sender = "",
-                                    text = "AES-256-GCM active • Tap Share icon for QR invite",
+                                    text = if (mode == TransportMode.DIRECT) {
+                                        "Direct AES-256-GCM tunnel open • Tap contact name to rename"
+                                    } else {
+                                        "AES-256-GCM room open • Tap Share for QR"
+                                    },
                                     isMe = false,
                                     isSystem = true
                                 )
                             )
                             isInChatRoom = true
                         } else {
-                            messages.add(
-                                ChatMessage(sender = "", text = "Reconnected to encrypted room", isMe = false, isSystem = true)
-                            )
+                            messages.add(ChatMessage(sender = "", text = "Reconnected to encrypted tunnel", isMe = false, isSystem = true))
                         }
                     }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    val json = try {
-                        JSONObject(text)
-                    } catch (_: Exception) {
-                        return
-                    }
+                    val json = try { JSONObject(text) } catch (_: Exception) { return }
                     when (json.optString("t")) {
                         "COUNT" -> {
                             val count = json.optInt("n", 1)
@@ -2335,6 +2763,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 if (count <= 1) {
                                     onlineKnownMembers.clear()
                                     typingPeers.clear()
+                                    if (activeChatMode == TransportMode.DIRECT && autoPingOnDirectOpen) {
+                                        autoPingOnDirectOpen = false
+                                        if (activeDirectContact?.peerFcmToken?.isNotBlank() == true) {
+                                            sendWakePingToActiveContact()
+                                        }
+                                    }
+                                } else {
+                                    autoPingOnDirectOpen = false
+                                }
+                            }
+                        }
+
+                        "WAKE_RESULT" -> {
+                            val ok = json.optBoolean("ok", false)
+                            val err = json.optString("err", "Could not deliver ping")
+                            runOnUiThread {
+                                if (ok) {
+                                    messages.add(
+                                        ChatMessage(
+                                            sender = "",
+                                            text = "Wake-up ping sent to ${activeDirectContact?.name ?: "peer"}",
+                                            isMe = false,
+                                            isSystem = true
+                                        )
+                                    )
+                                } else {
+                                    showStatus(err)
                                 }
                             }
                         }
@@ -2345,14 +2800,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             val plain = SecrexCrypto.decryptOrNull(cipherB64, key)
                             runOnUiThread {
                                 if (plain == null) {
-                                    messages.add(
-                                        ChatMessage(
-                                            sender = "",
-                                            text = "Blocked unreadable packet (wrong passkey)",
-                                            isMe = false,
-                                            isSystem = true
-                                        )
-                                    )
+                                    messages.add(ChatMessage(sender = "", text = "Blocked unreadable packet (wrong passkey)", isMe = false, isSystem = true))
                                 } else {
                                     handleIncomingOnlinePlaintext(plain)
                                 }
@@ -2363,9 +2811,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     runOnUiThread {
-                        if (activeOnlineSocket == webSocket) {
-                            handleUnexpectedOnlineDrop("Relay closed connection.")
-                        }
+                        if (activeOnlineSocket == webSocket) handleUnexpectedOnlineDrop("Relay closed connection.")
                     }
                 }
 
@@ -2385,21 +2831,28 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         activeOnlineSocket = null
         isOnlineConnected = false
 
-        // If already in chat, attempt silent auto-reconnect before wiping
-        if (isInChatRoom && activeChatMode == TransportMode.ONLINE && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+        if (isInChatRoom && activeChatMode != TransportMode.OFFLINE && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
             reconnectAttempts++
             isOnlineReconnecting = true
+            val modeSnapshot = activeChatMode
+            val titleSnapshot = activeRoomName
             mainHandler.postDelayed({
-                if (!onlineManualLeave && isInChatRoom && activeChatMode == TransportMode.ONLINE) {
-                    connectOnlineRoom(isReconnect = true)
+                if (!onlineManualLeave && isInChatRoom && activeChatMode != TransportMode.OFFLINE) {
+                    connectRelaySession(
+                        mode = modeSnapshot,
+                        wsUrl = activeOnlineWsUrl,
+                        roomCodeOrChannelId = activeOnlineRoomCode,
+                        passkeyOrSecret = activeOnlinePasskey,
+                        roomHash = activeRoomHash,
+                        displayTitle = titleSnapshot,
+                        isReconnect = true
+                    )
                 }
             }, 2500L)
         } else {
             SecrexKeepAliveService.stop(this)
             teardownOnlineSocket(sendBye = false)
-            if (isInChatRoom && activeChatMode == TransportMode.ONLINE) {
-                wipeAllRamState()
-            }
+            if (isInChatRoom && activeChatMode != TransportMode.OFFLINE) wipeAllRamState()
             showStatus("Connection lost: $reason")
         }
     }
@@ -2415,8 +2868,34 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val socket = activeOnlineSocket ?: return
         val key = activeAesKey ?: return
         val encrypted = SecrexCrypto.encrypt(plaintextFrame, key)
-        val envelope = JSONObject().put("t", "RELAY").put("d", encrypted).toString()
-        socket.send(envelope)
+        socket.send(JSONObject().put("t", "RELAY").put("d", encrypted).toString())
+    }
+
+    /**
+     * Updates peer's push token silently. Respects fixed user-chosen contact names
+     * and only uses the incoming alias if this slot was still an unnamed placeholder.
+     */
+    private fun syncDirectContactPeerMetadata(peerAlias: String?, peerToken: String?) {
+        val current = activeDirectContact ?: return
+        val fallbackName = if (!current.isNameFixed && !peerAlias.isNullOrBlank()) peerAlias else null
+        val cleanToken = if (!peerToken.isNullOrBlank()) peerToken else null
+        if (fallbackName == null && cleanToken == null) return
+
+        val updatedList = DirectVault.updatePeerDetails(this, current.channelId, fallbackName, cleanToken)
+        directContacts.clear()
+        directContacts.addAll(updatedList)
+        updatedList.firstOrNull { it.channelId == current.channelId }?.let { updated ->
+            activeDirectContact = updated
+            activeRoomName = updated.name
+        }
+    }
+
+    private fun resolvedDirectPeerLabel(fallbackFromPacket: String): String {
+        return if (activeChatMode == TransportMode.DIRECT) {
+            activeDirectContact?.name ?: fallbackFromPacket
+        } else {
+            fallbackFromPacket
+        }
     }
 
     private fun handleIncomingOnlinePlaintext(plain: String) {
@@ -2425,7 +2904,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         when (type) {
             FRAME_MSG -> {
-                val sender = parts.getOrElse(1) { "Peer" }
+                val rawSender = parts.getOrElse(1) { "Peer" }
+                val sender = resolvedDirectPeerLabel(rawSender)
                 val ttl = if (parts.size >= 4) parts[2].toIntOrNull() ?: 0 else 0
                 val body = if (parts.size >= 4) parts[3] else parts.getOrElse(2) { "" }
                 if (!onlineKnownMembers.contains(sender)) onlineKnownMembers.add(sender)
@@ -2435,69 +2915,70 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
 
             FRAME_PHOTO -> {
-                val sender = parts.getOrElse(1) { "Peer" }
+                val rawSender = parts.getOrElse(1) { "Peer" }
+                val sender = resolvedDirectPeerLabel(rawSender)
                 val ttl = parts.getOrElse(2) { "0" }.toIntOrNull() ?: 0
                 val b64 = parts.getOrElse(3) { return }
                 if (!onlineKnownMembers.contains(sender)) onlineKnownMembers.add(sender)
                 typingPeers.remove(sender)
                 val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
                 messages.add(
-                    ChatMessage(
-                        sender = sender,
-                        text = "View-Once Photo • Tap to reveal",
-                        isMe = false,
-                        expiresAtMillis = expiresAt,
-                        photoBase64 = b64,
-                        isPhotoCard = true
-                    )
+                    ChatMessage(sender = sender, text = "View-Once Photo • Tap to reveal", isMe = false, expiresAtMillis = expiresAt, photoBase64 = b64, isPhotoCard = true)
                 )
             }
 
             FRAME_TYPE_ON -> {
-                val typer = parts.getOrElse(1) { return }
+                val typer = resolvedDirectPeerLabel(parts.getOrElse(1) { return })
                 typingPeers[typer] = true
             }
 
             FRAME_TYPE_OFF -> {
-                val typer = parts.getOrElse(1) { return }
+                val typer = resolvedDirectPeerLabel(parts.getOrElse(1) { return })
                 typingPeers.remove(typer)
             }
 
             FRAME_NUKE -> {
-                val initiator = parts.getOrElse(1) { "Peer" }
+                val initiator = resolvedDirectPeerLabel(parts.getOrElse(1) { "Peer" })
                 closeAndShredViewingPhoto()
                 typingPeers.clear()
                 messages.clear()
-                messages.add(ChatMessage(sender = "", text = "$initiator wiped room chat from RAM", isMe = false, isSystem = true))
+                messages.add(ChatMessage(sender = "", text = "$initiator wiped chat from RAM", isMe = false, isSystem = true))
             }
 
-            FRAME_HELLO -> {
-                val newcomer = parts.getOrElse(1) { return }
-                if (!onlineKnownMembers.contains(newcomer)) onlineKnownMembers.add(newcomer)
-                messages.add(ChatMessage(sender = "", text = "$newcomer joined the encrypted room", isMe = false, isSystem = true))
-                sendOnlineEncryptedFrame("$FRAME_PONG|$myUsername")
+            FRAME_HELLO, FRAME_PAIR_ACK -> {
+                val rawNewcomer = parts.getOrElse(1) { return }
+                val newcomerToken = parts.getOrElse(2) { "" }
+                if (activeChatMode == TransportMode.DIRECT) {
+                    syncDirectContactPeerMetadata(rawNewcomer, newcomerToken)
+                }
+                val displayName = resolvedDirectPeerLabel(rawNewcomer)
+                if (!onlineKnownMembers.contains(displayName)) onlineKnownMembers.add(displayName)
+                messages.add(ChatMessage(sender = "", text = "$displayName is online", isMe = false, isSystem = true))
+                sendOnlineEncryptedFrame("$FRAME_PONG|$myUsername|$myFcmToken")
             }
 
-            FRAME_PONG -> {
-                val existingMember = parts.getOrElse(1) { return }
-                if (!onlineKnownMembers.contains(existingMember)) onlineKnownMembers.add(existingMember)
+            FRAME_PONG, FRAME_TOKEN_SYNC -> {
+                val rawExisting = parts.getOrElse(1) { return }
+                val peerToken = parts.getOrElse(2) { "" }
+                if (activeChatMode == TransportMode.DIRECT) {
+                    syncDirectContactPeerMetadata(rawExisting, peerToken)
+                }
+                val displayName = resolvedDirectPeerLabel(rawExisting)
+                if (!onlineKnownMembers.contains(displayName)) onlineKnownMembers.add(displayName)
             }
 
             FRAME_BYE -> {
-                val departed = parts.getOrElse(1) { return }
+                val departed = resolvedDirectPeerLabel(parts.getOrElse(1) { return })
                 onlineKnownMembers.remove(departed)
                 typingPeers.remove(departed)
-                messages.add(ChatMessage(sender = "", text = "$departed left the room", isMe = false, isSystem = true))
+                messages.add(ChatMessage(sender = "", text = "$departed went offline", isMe = false, isSystem = true))
             }
         }
     }
 
     private fun teardownOnlineSocket(sendBye: Boolean) {
         if (sendBye && isOnlineConnected) {
-            try {
-                sendOnlineEncryptedFrame("$FRAME_BYE|$myUsername")
-            } catch (_: Exception) {
-            }
+            try { sendOnlineEncryptedFrame("$FRAME_BYE|$myUsername") } catch (_: Exception) {}
         }
         val socket = activeOnlineSocket
         activeOnlineSocket = null
@@ -2505,10 +2986,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         isOnlineConnected = false
         isOnlineConnecting = false
         isOnlineReconnecting = false
-        try {
-            socket?.close(1000, "Leaving room")
-        } catch (_: Exception) {
-        }
+        try { socket?.close(1000, "Leaving") } catch (_: Exception) {}
     }
 
     // =========================================================================
@@ -2518,8 +2996,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun cycleDisappearingTimer() {
         val nextIdx = (ttlOptions.indexOf(selectedTtlSeconds) + 1) % ttlOptions.size
         selectedTtlSeconds = ttlOptions[nextIdx]
-        val label = if (selectedTtlSeconds == 0) "Disappearing timer OFF" else "Messages will self-destruct in ${selectedTtlSeconds}s"
-        showStatus(label)
+        showStatus(if (selectedTtlSeconds == 0) "Disappearing timer OFF" else "Messages will self-destruct in ${selectedTtlSeconds}s")
     }
 
     private fun sendChatMessage(text: String) {
@@ -2533,11 +3010,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             sendTypingState(false)
             localTypingSent = false
         }
-
-        if (activeChatMode == TransportMode.ONLINE) {
-            sendOnlineEncryptedFrame(frame)
-        } else {
+        if (activeChatMode == TransportMode.OFFLINE) {
             sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+        } else {
+            sendOnlineEncryptedFrame(frame)
         }
         val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
         messages.add(ChatMessage(sender = myUsername, text = text, isMe = true, expiresAtMillis = expiresAt))
@@ -2545,19 +3021,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun sendTypingState(isTyping: Boolean) {
         val frame = "${if (isTyping) FRAME_TYPE_ON else FRAME_TYPE_OFF}|$myUsername"
-        if (activeChatMode == TransportMode.ONLINE) {
-            sendOnlineEncryptedFrame(frame)
-        } else {
+        if (activeChatMode == TransportMode.OFFLINE) {
             sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+        } else {
+            sendOnlineEncryptedFrame(frame)
         }
     }
 
     private fun nukeRoomChat() {
         val frame = "$FRAME_NUKE|$myUsername"
-        if (activeChatMode == TransportMode.ONLINE) {
-            sendOnlineEncryptedFrame(frame)
-        } else {
+        if (activeChatMode == TransportMode.OFFLINE) {
             sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.toList(), frame)
+        } else {
+            sendOnlineEncryptedFrame(frame)
         }
         closeAndShredViewingPhoto()
         typingPeers.clear()
@@ -2570,11 +3046,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         mainHandler.removeCallbacksAndMessages(null)
         SecrexKeepAliveService.stop(this)
 
-        if (activeChatMode == TransportMode.ONLINE) {
-            teardownOnlineSocket(sendBye = true)
-            wipeAllRamState()
-            showStatus("Disconnected. Keys & chat wiped from RAM.")
-        } else {
+        if (activeChatMode == TransportMode.OFFLINE) {
             Nearby.getConnectionsClient(this).apply {
                 stopAdvertising()
                 stopDiscovery()
@@ -2583,6 +3055,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val wasHost = isOfflineHost
             wipeAllRamState()
             showStatus(if (wasHost) "Local room closed & wiped." else "Left local group & wiped.")
+        } else {
+            teardownOnlineSocket(sendBye = true)
+            wipeAllRamState()
+            showStatus("Disconnected. Messages wiped from RAM.")
         }
     }
 
@@ -2590,6 +3066,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         viewingPhotoMessageId = null
         viewingPhotoBitmap = null
         qrDialogPayload = null
+        isPairingQrActive = false
+        activeDirectContact = null
+        contactBeingRenamed = null
+        autoPingOnDirectOpen = false
+        pendingPairAckToSend = false
         isInChatRoom = false
         isOfflineHost = false
         isOfflineRoomOpen = false
@@ -2599,6 +3080,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         onlineTotalCount = 1
         activeOnlineRoomCode = ""
         activeOnlinePasskey = ""
+        activeRoomHash = ""
         onlineKnownMembers.clear()
         offlineConnectedPeers.clear()
         offlineDiscoveredRooms.clear()
@@ -2672,10 +3154,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun stopOfflineDiscoveryOnly() {
-        try {
-            Nearby.getConnectionsClient(this).stopDiscovery()
-        } catch (_: Exception) {
-        }
+        try { Nearby.getConnectionsClient(this).stopDiscovery() } catch (_: Exception) {}
         isOfflineDiscovering = false
         offlineConnectingToName = null
         offlineDiscoveredRooms.clear()
@@ -2746,13 +3225,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private val offlineDiscoveryCallback = object : EndpointDiscoveryCallback() {
-        override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
-            offlineDiscoveredRooms[endpointId] = info.endpointName
-        }
-
-        override fun onEndpointLost(endpointId: String) {
-            offlineDiscoveredRooms.remove(endpointId)
-        }
+        override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) { offlineDiscoveredRooms[endpointId] = info.endpointName }
+        override fun onEndpointLost(endpointId: String) { offlineDiscoveredRooms.remove(endpointId) }
     }
 
     private val offlineConnectionCallback = object : ConnectionLifecycleCallback() {
@@ -2808,75 +3282,47 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             when (type) {
                 FRAME_MSG -> {
-                    val sender = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { endpointId }
-                    else parts.getOrElse(1) { "Peer" }
+                    val sender = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { endpointId } else parts.getOrElse(1) { "Peer" }
                     val ttl = if (parts.size >= 4) parts[2].toIntOrNull() ?: 0 else 0
                     val body = if (parts.size >= 4) parts[3] else parts.getOrElse(2) { "" }
                     typingPeers.remove(sender)
                     val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
                     messages.add(ChatMessage(sender = sender, text = body, isMe = false, expiresAtMillis = expiresAt))
-                    if (isOfflineHost) {
-                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_MSG|$sender|$ttl|$body")
-                    }
+                    if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_MSG|$sender|$ttl|$body")
                 }
-
                 FRAME_PHOTO -> {
-                    val sender = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { endpointId }
-                    else parts.getOrElse(1) { "Peer" }
+                    val sender = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { endpointId } else parts.getOrElse(1) { "Peer" }
                     val ttl = parts.getOrElse(2) { "0" }.toIntOrNull() ?: 0
                     val b64 = parts.getOrElse(3) { return }
                     typingPeers.remove(sender)
                     val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
-                    messages.add(
-                        ChatMessage(
-                            sender = sender,
-                            text = "View-Once Photo • Tap to reveal",
-                            isMe = false,
-                            expiresAtMillis = expiresAt,
-                            photoBase64 = b64,
-                            isPhotoCard = true
-                        )
-                    )
-                    if (isOfflineHost) {
-                        sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_PHOTO|$sender|$ttl|$b64")
-                    }
+                    messages.add(ChatMessage(sender = sender, text = "View-Once Photo • Tap to reveal", isMe = false, expiresAtMillis = expiresAt, photoBase64 = b64, isPhotoCard = true))
+                    if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_PHOTO|$sender|$ttl|$b64")
                 }
-
                 FRAME_TYPE_ON -> {
-                    val typer = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { return }
-                    else parts.getOrElse(1) { return }
+                    val typer = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { return } else parts.getOrElse(1) { return }
                     typingPeers[typer] = true
                     if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_TYPE_ON|$typer")
                 }
-
                 FRAME_TYPE_OFF -> {
-                    val typer = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { return }
-                    else parts.getOrElse(1) { return }
+                    val typer = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { return } else parts.getOrElse(1) { return }
                     typingPeers.remove(typer)
                     if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_TYPE_OFF|$typer")
                 }
-
                 FRAME_NUKE -> {
-                    val initiator = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { "Member" }
-                    else parts.getOrElse(1) { "Member" }
+                    val initiator = if (isOfflineHost) offlineConnectedPeers[endpointId] ?: parts.getOrElse(1) { "Member" } else parts.getOrElse(1) { "Member" }
                     closeAndShredViewingPhoto()
                     typingPeers.clear()
                     messages.clear()
                     messages.add(ChatMessage(sender = "", text = "$initiator wiped local chat from RAM", isMe = false, isSystem = true))
                     if (isOfflineHost) sendOfflineFrameToEndpoints(offlineConnectedPeers.keys.filter { it != endpointId }, "$FRAME_NUKE|$initiator")
                 }
-
-                FRAME_SYS -> {
-                    val notice = parts.getOrElse(1) { return }
-                    messages.add(ChatMessage(sender = "", text = notice, isMe = false, isSystem = true))
-                }
-
+                FRAME_SYS -> messages.add(ChatMessage(sender = "", text = parts.getOrElse(1) { return }, isMe = false, isSystem = true))
                 FRAME_MEMBERS -> {
                     val csv = parts.getOrElse(1) { "" }
                     offlineMemberLabels.clear()
                     if (csv.isNotBlank()) offlineMemberLabels.addAll(csv.split(","))
                 }
-
                 FRAME_ROOM -> {
                     val title = parts.getOrElse(1) { "" }
                     if (title.isNotBlank()) activeRoomName = title
@@ -2892,14 +3338,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun cleanAlias(): String {
         val cleaned = myUsername.trim().replace("|", "_").replace(",", "_").ifBlank { generateCodename() }
         myUsername = cleaned
+        DirectVault.saveMyAlias(this, cleaned)
         return cleaned
     }
 
     private fun copyOnlineInvite(roomCode: String, passkey: String) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = "Secrex Encrypted Room\nRoom Code: $roomCode\nPasskey: $passkey"
-        clipboard.setPrimaryClip(ClipData.newPlainText("Secrex Invite", text))
-        showStatus("Invite copied. Share it securely with your peer.")
+        clipboard.setPrimaryClip(ClipData.newPlainText("Secrex Invite", "Secrex Encrypted Room\nRoom Code: $roomCode\nPasskey: $passkey"))
+        showStatus("Invite copied.")
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -2940,10 +3386,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION
             )
-            else -> arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
+            else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         }
     }
 
@@ -2975,11 +3418,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun openSettings(action: String) {
-        try {
-            startActivity(Intent(action))
-        } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_SETTINGS))
-        }
+        try { startActivity(Intent(action)) } catch (_: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
     }
 
     private fun showStatus(message: String) {
